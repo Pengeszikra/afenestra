@@ -1,5 +1,5 @@
 {
-  "name": "afna",
+  "name": "@pengeszikra/afna",
   "version": "26.12.31001",
   "description": "Afenestra – a tiled Blood terminal for shells, 3Draft scenes and graphical programs",
   "type": "module",
