@@ -3,4 +3,5 @@
 /3draft-nexus-*.tgz
 .DS_Store
 /target/
+/afenestra-*.tgz
 /afna-*.tgz

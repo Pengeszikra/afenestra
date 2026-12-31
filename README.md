@@ -10,8 +10,8 @@
 
 | Command | What runs today | Install after publication |
 | --- | --- | --- |
-| `afna` | Blood desktop application with terminal, scene, program and web tiles | `npm install -g @pengeszikra/afna` |
-| `rafna` | Rust terminal multiplexer with its own PTYs and VT parser | `cargo install rafna --locked` |
+| `afna` | Blood desktop application with terminal, scene, program and web tiles | `npm install -g afenestra` |
+| `rafna` | Rust terminal multiplexer with its own PTYs and VT parser | `cargo install afenestra --locked` |
 
 Both commands can coexist. This is a preview. Rust runs in your current terminal without Blood. It forwards graphical requests to the separately installed `afna`, which can open a separate window. The two interfaces have different shortcuts.
 
@@ -153,7 +153,7 @@ joints and animations. Of the saved view it uses only the camera and the backgro
 
 ## Development and releases
 
-Blood sources live in `src/`, optional native helpers in `native/`, the npm launcher in `npm/` and the Rust binary in `rust/`. The npm module also exports frozen project metadata and `@pengeszikra/afna/logo.svg`.
+Blood sources live in `src/`, optional native helpers in `native/`, the npm launcher in `npm/` and the Rust binary in `rust/`. The npm module also exports frozen project metadata and `afenestra/logo.svg`.
 
 Use the same calendar version in `package.blood`, `src/main.blood`, `package.json`, `npm/index.js` and `Cargo.toml`. For example, the first build on December 31, 2026 is `26.12.31001`. Refresh and commit `Cargo.lock` with the release.
 

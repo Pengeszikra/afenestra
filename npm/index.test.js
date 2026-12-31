@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import project, { name, version, tagline, status } from "@pengeszikra/afna";
+import project, { name, version, tagline, status } from "afenestra";
 
 test("public exports match the package and release date format", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.equal(name, pkg.name);
+  assert.equal(pkg.name, "afenestra");
   assert.equal(pkg.bin.afna, "npm/afna.js");
   assert.equal(pkg.publishConfig.access, "public");
   assert.equal(version, pkg.version);
@@ -16,7 +17,7 @@ test("public exports match the package and release date format", () => {
 });
 
 test("the exported logo identifies Afenestra", () => {
-  const svg = readFileSync(new URL(import.meta.resolve("@pengeszikra/afna/logo.svg")), "utf8");
+  const svg = readFileSync(new URL(import.meta.resolve("afenestra/logo.svg")), "utf8");
   assert.match(svg, /Afenestra/);
 });
 

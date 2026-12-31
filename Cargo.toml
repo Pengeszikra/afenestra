@@ -1,5 +1,5 @@
 [package]
-name = "rafna"
+name = "afenestra"
 version = "26.12.31001"
 edition = "2021"
 description = "Afenestra's Rust terminal workspace with split panes and an optional afna graphics bridge"
