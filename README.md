@@ -1,6 +1,4 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/Pengeszikra/afenestra/main/assets/afenestra.svg" width="760" alt="Afenestra">
-</p>
+![Afenestra](https://raw.githubusercontent.com/Pengeszikra/afenestra/main/assets/afenestra.svg)
 
 # Afenestra
 
