@@ -1,0 +1,163 @@
+/// Other programs in a tile: `afna run PROGRAM` in its shell.
+///
+/// The command turns into the program itself, so the shell sees its words, its exit code and Ctrl+C.
+/// Before that it asks the system to load a library (native/guest.c) into it, which hides the window
+/// and meets Afenestra in a folder, much like the editor's relay does.
+namespace afna
+
+const GUEST_DIR: str = "AFNA_GUEST_DIR"
+const GUEST_LIGHT: str = "AFNA_GUEST_LIGHT"
+const GUEST_LIBRARY: str = "afna-guest.dylib"
+/// The first line of a note in the mailbox that is about a program. Scene paths start with "/".
+const RUN_NOTE: str = "run"
+/// A program that has drawn nothing for this long probably cannot be shown.
+const SILENT_NS: u64 = 15_000_000_000
+
+/// A program that asks for the pane.
+@derive(Eq)
+pub struct Guest { pid: u32, dir: str, name: str, web: bool = false }
+
+pub fn Guest.note(g: Guest) -> str { "${if g.web { WEB_NOTE } else { RUN_NOTE }}\n${g.pid}\n${g.dir}\n${g.name}" }
+
+pub fn Guest.read(note: str) -> Option<Guest> {
+    let parts: Vec<str> = []
+    for p in note.split("\n") { parts.push(p.clone()) }
+    if parts.len() != 4 || parts[0] != RUN_NOTE && parts[0] != WEB_NOTE { return .None }
+    let pid = std.num.parse_u64(parts[1]) ?? 0
+    // 0 and 1 are never a program of ours, and signals to them reach far.
+    if pid < 2 || pid > 0x7fffffff || !parts[2].starts_with("/") { return .None }
+    .Some(Guest { pid: pid.to_u32(), dir: parts[2].clone(), name: parts[3].clone(), web: parts[0] == WEB_NOTE })
+}
+
+/// Where a picture of `w` by `h` goes in a pane, whole and in the middle: left, top and scale.
+pub fn placed(w: f32, h: f32, pane_w: f32, pane_h: f32) -> (f32, f32, f32) {
+    if w <= 0.0 || h <= 0.0 || pane_w <= 0.0 || pane_h <= 0.0 { return (0.0, 0.0, 1.0) }
+    let k = std.f32.min(pane_w / w, pane_h / h)
+    // A point more or less is only rounding.
+    if std.f32.abs(w - pane_w) <= 1.0 && std.f32.abs(h - pane_h) <= 1.0 { return (0.0, 0.0, 1.0) }
+    ((pane_w - w * k) / 2.0, (pane_h - h * k) / 2.0, k)
+}
+
+/// The newest frame: its number, file, pixels and points.
+@derive(Copy, Eq)
+pub struct Shot { count: u64, slot: u64, w: u64, h: u64, points_w: u64, points_h: u64 }
+
+pub fn Shot.read(line: str) -> Option<Shot> {
+    let n: Vec<u64> = []
+    for p in line.trim().split(" ") { n.push(std.num.parse_u64(p) ?? 0) }
+    if n.len() != 6 || n[0] == 0 || n[1] > 9 { return .None }
+    for i in 2..6u64 { if n[i] == 0 || n[i] > 32768 { return .None } }
+    .Some(Shot { count: n[0], slot: n[1], w: n[2], h: n[3], points_w: n[4], points_h: n[5] })
+}
+
+fn alive(pid: u32) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid.to_u64(), 0)?; true } catch { _ => false }
+}
+
+/// Welcomes a program: it may write to its folder, and hears how large the pane is.
+fn Ray.guest(g: Guest, now: u64) -> Ray {
+    Ray { pid: g.pid, dir: g.dir.clone(), name: g.name.clone(), w: 8192, h: 8192, since: now, web: g.web, ..Ray.none() }
+}
+
+pub fn Ray.is_guest(r: Ray) -> bool { !r.name.is_empty() }
+
+fn Ray.shot(r: Ray) -> Option<Shot> needs { std.sys.Fs } {
+    Shot.read(try { std.sys.Fs.read_text(std.path.join(r.dir, "now"))? } catch { _ => return .None })
+}
+
+/// Puts a program's newest frame on the screen. The pixels go to the card straight from the shared file.
+fn Ray.look_guest(mut r: Ray, mut f: Face3, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(t) = r.shot() else { return }
+    if t.count == r.count { return }
+    let path = std.path.join(r.dir, "frame-${t.slot}")
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { _ => return }
+    let size = t.w * t.h * 4
+    if map.view_of().len >= size {
+        f.image = sh.replace_image(f.image, map.view_of()[0..size], t.w, t.h)
+        r.count = t.count
+        r.seen = .Some(Stamp { modified: 0, len: t.count })
+        r.guest_w = t.points_w.to_f32()
+        r.guest_h = t.points_h.to_f32()
+        r.place(mut f)
+        f.caption = ""
+        f.pane.dirty = true
+    }
+    let _ = try map.close()
+}
+
+/// Fits the picture into the pane as it is now.
+fn Ray.place(mut r: Ray, mut f: Face3) {
+    let body = f.body
+    let (x, y, k) = placed(r.guest_w, r.guest_h, body.w, body.h)
+    r.left = x
+    r.top = y
+    r.zoom = k
+    f.image_x = x
+    f.image_y = y
+    f.image_w = r.guest_w * k
+    f.image_h = r.guest_h * k
+}
+
+/// The file a command name stands for, as a shell finds it.
+fn find_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.contains("/") { return if std.sys.Fs.exists(name) ?? false { .Some(name.clone()) } else { .None } }
+    for d in (std.sys.Env.var("PATH") ?? "").split(":") {
+        let path = std.path.join(d, name)
+        if !d.is_empty() && (std.sys.Fs.exists(path) ?? false) { return .Some(path) }
+    }
+    .None
+}
+
+/// Asks for the tile of this shell: makes the folder and leaves a note. One program at a time.
+fn claim(kind: str, name: str) -> Option<Guest> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(mailbox) = std.sys.Env.var(MAILBOX) else {
+        std.sys.Stdio.eprintln("afna: this works in a shell inside Afenestra. To start one: afna")
+        return .None
+    }
+    let lock = "$mailbox.run"
+    let last = try { std.sys.Fs.read_text(lock)? } catch { _ => "" }
+    if Guest.read(last) is .Some(g) {
+        if alive(g.pid) { std.sys.Stdio.eprintln("afna: ${g.name} still runs in this tile"); return .None }
+    }
+    let pid = std.sys.Process.pid()
+    let guest = Guest { pid, dir: "$mailbox.run-$pid", name: name.replace("\n", " "), web: kind == WEB_NOTE }
+    try {
+        std.sys.Fs.create_dir_mode(guest.dir, 448u32)?
+        std.sys.Fs.write_atomic(std.path.join(guest.dir, EVENTS_FILE), std.bytes.of_str(""))?
+        std.sys.Fs.write_atomic(lock, std.bytes.of_str(guest.note()))?
+        std.sys.Fs.write_atomic(mailbox, std.bytes.of_str(guest.note()))?
+        .Some(guest)
+    } catch { _ => { std.sys.Stdio.eprintln("afna: ${guest.dir} could not be made"); .None } }
+}
+
+/// `afna run`: becomes the program. Returns only when that is not possible.
+pub fn run_guest(given: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    let light = given.len > 0 && given[0] == "--light"
+    let argv: Vec<str> = []
+    for i in (if light { 1u64 } else { 0u64 })..given.len { argv.push(given[i].clone()) }
+    if argv.is_empty() { std.sys.Stdio.eprintln("afna: run needs a program"); return 2 }
+    let name = argv[0].clone()
+    let owner = match (std.sys.Env.var(MAILBOX), std.sys.Env.var(RAY_OWNER)) {
+        (.Some(_), .Some(o)) => o,
+        _ => { std.sys.Stdio.eprintln("afna: run works in a shell inside Afenestra. To start one: afna"); return 1 }
+    }
+    if !(std.os.target() is .MacOs) { std.sys.Stdio.eprintln("afna: run works only on macOS so far"); return 1 }
+    let .Some(program) = find_program(name) else { std.sys.Stdio.eprintln("afna: $name: not found"); return 127 }
+    let .Some(guest) = claim(RUN_NOTE, std.path.file_name(program) ?? "program") else { return 1 }
+    try {
+        let me = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+        let library = std.path.join(std.path.parent(me) ?? "/", GUEST_LIBRARY)
+        if !(std.sys.Fs.exists(library)?) {
+            std.sys.Stdio.eprintln("afna: $library is missing. In the source folder: sh native/build.sh")
+            let _ = try std.sys.Fs.remove_tree(guest.dir)
+            return 1
+        }
+        let env = std.sys.Env.snapshot().set("DYLD_INSERT_LIBRARIES", library)?.set(GUEST_DIR, guest.dir)?
+            .set(RAY_OWNER, owner)?.set("SDL_MAC_BACKGROUND_APP", "1")?
+        if light { env = (move env).set(GUEST_LIGHT, "1")? }
+        std.sys.exec_replace(program, argv, env)?
+    } catch { _ => {} }
+    std.sys.Stdio.eprintln("afna: $name could not be started")
+    let _ = try std.sys.Fs.remove_tree(guest.dir)
+    126
+}

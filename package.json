@@ -1,0 +1,52 @@
+{
+  "name": "afna",
+  "version": "26.12.31001",
+  "description": "Afenestra – a tiled Blood terminal for shells, 3Draft scenes and graphical programs",
+  "type": "module",
+  "main": "./npm/index.js",
+  "exports": {
+    ".": "./npm/index.js",
+    "./logo.svg": "./assets/afenestra.svg"
+  },
+  "files": [
+    "npm/*.js",
+    "!npm/*.test.js",
+    "assets",
+    "native",
+    "src",
+    "package.blood",
+    "package.lock",
+    "DISCLAIMER*.md"
+  ],
+  "scripts": {
+    "test": "node --test npm/index.test.js",
+    "prepack": "npm test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Pengeszikra/afenestra.git"
+  },
+  "homepage": "https://github.com/Pengeszikra/afenestra#readme",
+  "bugs": {
+    "url": "https://github.com/Pengeszikra/afenestra/issues"
+  },
+  "author": "Vívó Péter",
+  "license": "MIT",
+  "keywords": [
+    "shell",
+    "terminal",
+    "workspace",
+    "3draft",
+    "tiling",
+    "blood"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "afna": "npm/afna.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

@@ -1,2 +1,173 @@
-# afenestra
-kiss terminal shell :: based on 3draft-nexus powered by blood 🩸 &amp; rust
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Pengeszikra/afenestra/main/assets/afenestra.svg" width="760" alt="Afenestra">
+</p>
+
+# Afenestra
+
+**A KISS terminal shell.** Built on [3Draft Nexus](https://github.com/Pengeszikra/3draft-nexus), powered by 🩸 Blood and 🦀 Rust.
+
+*Sine fenestris* means “without windows.” Start with your shell. Split the workspace, run a build on one side and open a 3Draft scene on the other. In the Blood app, closing the scene brings back the terminal behind it.
+
+| Command | What runs today | Install after publication |
+| --- | --- | --- |
+| `afna` | Blood desktop application with terminal, scene, program and web tiles | `npm install -g afna` |
+| `rafna` | Rust terminal multiplexer with its own PTYs and VT parser | `cargo install rafna --locked` |
+
+Both commands can coexist. This is a preview. Rust runs in your current terminal without Blood. It forwards graphical requests to the separately installed `afna`, which can open a separate window. The two interfaces have different shortcuts.
+
+## Try it from source
+
+From the repository root, choose either path. For Rust, use a current stable Rust toolchain.
+
+```sh
+cargo install --path . --locked
+rafna
+```
+
+Press **Ctrl+B**, release it, then press **%** for columns or **"** for rows. All panes share the chosen direction. Use **Ctrl+B** then **n** or **p** to switch, and type `exit` to close the active shell. Press **Ctrl+B** twice to send it through. Try `rafna --run 'pwd'` to start with a command. New shells start in the directory where you launched rafna.
+
+### Blood requirements
+
+Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Git and the [native UI prerequisites](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/ui). On macOS use Xcode Command Line Tools 16.3 or newer. On Linux install Clang 19+, Vulkan, wgpu-native v29 and development headers for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig **before** building. Windows support is unverified.
+
+```sh
+mkdir -p build
+blood pkg fetch
+blood build afna.main --release -o build/afna
+./build/afna
+```
+
+For the npm launcher use Node.js 22+. Run `npm install -g .` from the checkout or install the published package. On first launch it fetches locked Blood dependencies and compiles locally into `~/.cache/afenestra/<platform>-<arch>/<version>/build`. No compiler runs during npm installation. To reuse a local build and its optional helpers, set `export AFNA_BIN="$PWD/build/afna"` in the checkout. Both launchers accept this path to a **native** executable. Leave it unset when using the default npm build.
+
+## Using afna
+
+```sh
+afna                       # start with one shell
+afna --view scene.3draft   # watch a file while another tool edits it
+afna scene.3draft          # use Bloo3D-Ray if available
+afna run ./game            # optional macOS guest library
+afna web https://example.com
+```
+
+Inside Afenestra the last three use the tile you type them in, and the terminal is back when they end.
+Anywhere else they open a new window. `afna open SCENE`, `afna run PROGRAM` and `afna web ADDRESS` say which one you mean.
+
+| Keys on macOS | Elsewhere | |
+| --- | --- | --- |
+| Cmd+D | Ctrl+Shift+O | split to the right |
+| Shift+Cmd+D | Ctrl+Shift+E | split down |
+| Cmd+W | Ctrl+Shift+W | close the tile |
+| Cmd+Alt+arrows | Ctrl+Alt+arrows | go to the tile on that side |
+| Cmd+[, Cmd+] | Ctrl+Shift+[, Ctrl+Shift+] | go to the previous, the next tile |
+| Cmd+1 to Cmd+9 | Ctrl+Shift+1 to 9 | go to a tile by its number |
+| Shift+Cmd+Enter | Ctrl+Shift+Enter | fill the window with the tile, and back |
+| Cmd+J | Ctrl+Shift+J | the terminal behind a scene or a program, and back |
+| Cmd+. | Ctrl+Shift+. | send Ctrl+C to the tile's shell, which ends a program |
+
+Drag the line between two tiles to resize them. A new tile starts in the folder of the one it came from, and
+`exit` closes a tile. Closing one where something still runs asks first. The original desktop workflow was tested on macOS.
+
+### The editor
+
+Scenes open in [Bloo3D-Ray](https://github.com/Pengeszikra/bloo3D-ray). Afenestra looks for its checkout beside its own,
+or where `BLOO3D_RAY` points. It needs the built `bloo3d-ray` program there and `node` (22 or newer) on the `PATH`.
+The editor has all its own keys and commands; its [README](https://github.com/Pengeszikra/bloo3D-ray#editor) lists them.
+`/save NAME` writes the scene to Downloads, and `/quit` brings the terminal back.
+
+Closing a tile or the window with unsaved changes warns first; closing again within 30 seconds gives them up.
+The editor does not read a scene again when its file changes, because that could undo your work.
+
+The editor draws in a hidden window and Afenestra shows its frames, about 30 a second.
+
+### Graphical programs
+
+Programs that draw with SDL2 and OpenGL run in a tile:
+
+```sh
+afna ./game
+afna --light ./game
+```
+
+The program needs no changes. Its window stays hidden, its frames appear in the tile, and the pointer and the
+keyboard go back to it. Several can run at once, one in each tile.
+
+`--light` draws one pixel a point instead of the full Retina resolution. The picture is coarser and much faster:
+[Wyoming](https://github.com/Pengeszikra/wyoming-space-station) runs at about 55 frames a second on an M1, against 16 to 25 without it.
+
+This needs macOS and a small library beside `afna`, built with SDL2 from Homebrew:
+
+```sh
+brew install sdl2
+sh native/build.sh
+```
+
+- Only a program's first OpenGL window is shown.
+- The program has to load SDL2 as a shared library, the same one the library was built with. Programs with SDL2
+  built in, or protected by a hardened runtime, open their own window as usual. So does a program that a script starts
+  through a system tool such as `/bin/sh`.
+- A program that holds the mouse gets its movement, but the pointer stays free. At the edge of the tile the look
+  goes on turning by itself.
+
+### Web pages
+
+```sh
+afna https://example.com
+afna web example.com
+afna web                # an empty page, with the keyboard in the address bar
+```
+
+Pages are drawn by [Blood Browser](https://github.com/context-dot-dev/blood-browser), which has no window of its own.
+`native/get-browser.sh` fetches the release this was tried with (13 MB, for Apple silicon) and checks its SHA-256.
+Afenestra also takes the program `BLOOD_BROWSER` names, or a `blood-browser` on the `PATH`.
+
+| Keys on macOS | Elsewhere | |
+| --- | --- | --- |
+| Cmd+L | Ctrl+L | type an address, or words to search for with DuckDuckGo |
+| Cmd+[, Cmd+] | Ctrl+[, Ctrl+] | back, forward |
+| Cmd+R | Ctrl+R | load the page again, or stop loading |
+| Cmd+C, Cmd+X, Cmd+V | Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste |
+
+- There is no sound or video, and heavy web apps can be slow or broken. Some sites turn the browser away as a bot.
+- Its authors say it had no security audit yet. Do not sign in to accounts that matter, and do not open pages you do
+  not trust.
+- Every page starts without cookies, and they are gone when it closes. Downloads are refused.
+- A link that wants a new window opens in the same tile. Questions a page asks in a dialog are answered with no.
+
+### The viewer
+
+With `--view`, or without bloo3D-ray, scenes open in a plain viewer. It reads a scene again whenever its file
+changes and the camera stays where it is, so a tool in the terminal can edit what you see.
+
+| Keys and pointer | |
+| --- | --- |
+| drag, arrows | turn the scene |
+| right drag, Shift+drag | move it |
+| wheel, `+`, `-` | closer, away |
+| `0`, `F` | the saved view, the whole model |
+| `q`, Escape | back to the terminal |
+
+`afna --screenshot out.png scene.3draft` draws the window to a file without opening it.
+
+The viewer reads `3draft-scene` versions 1 to 3 and only displays them. It does not edit scenes or play
+joints and animations. Of the saved view it uses only the camera and the background.
+
+## Development and releases
+
+Blood sources live in `src/`, optional native helpers in `native/`, the npm launcher in `npm/` and the Rust binary in `rust/`. The npm module also exports frozen project metadata and `afna/logo.svg`.
+
+Use the same calendar version in `package.blood`, `src/main.blood`, `package.json`, `npm/index.js` and `Cargo.toml`. For example, the first build on December 31, 2026 is `26.12.31001`. Refresh and commit `Cargo.lock` with the release.
+
+```sh
+blood pkg fetch
+blood test
+npm test
+cargo test --locked
+npm publish --dry-run
+cargo publish --dry-run --locked
+```
+
+After reviewing both packages, a maintainer signed in to the respective registries can run `npm publish` and `cargo publish --locked` from the same clean checkout. Each registry publishes independently.
+
+Adapted from [3Draft Nexus](https://github.com/Pengeszikra/3draft-nexus/tree/9c2b1d841dd3839d732b82483d68a4ae8d3bb725), which builds on [mesh3ll](https://github.com/Pengeszikra/mesh3ll). The original Nexus artwork remains in `assets/3draft-nexus.svg`.
+
+[MIT license](LICENSE) · [Disclaimer](DISCLAIMER.md) · [Felelősségi nyilatkozat](DISCLAIMER.hu.md)

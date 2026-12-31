@@ -1,0 +1,229 @@
+/// How the window is divided. Every tile is a leaf of a tree, and every split is a fork with two sides,
+/// so a tile can be split again and again, and its neighbour takes the room when it closes.
+namespace afna
+
+/// The strip between two tiles, and how far from it the pointer still grabs it.
+const DIVIDER_PT: f32 = 1.0
+const GRAB_PT: f32 = 4.0
+const MIN_TILE_PT: f32 = 80.0
+
+/// Where the second side of a fork is.
+@derive(Copy, Eq, Show)
+pub enum Axis { Right, Down }
+
+@derive(Copy, Eq, Show)
+pub enum Way { Left, Right, Up, Down }
+
+@derive(Copy, Eq, Show)
+enum Part {
+    Gone
+    Leaf { id: u64 }
+    /// `ratio` is the share of side `a`; `a` and `b` are places in the tree's list.
+    Fork { axis: Axis, ratio: f32, a: u64, b: u64 }
+}
+
+@derive(Copy, Eq, Show)
+struct Knot { up: u64, part: Part }
+
+/// The root is always the first in the list.
+@derive(Eq, Show)
+pub struct Tree { knots: Vec<Knot> }
+
+@derive(Copy, Eq, Show)
+pub struct Area { x: f32, y: f32, w: f32, h: f32 }
+
+pub fn Area.contains(a: Area, x: f32, y: f32) -> bool {
+    x >= a.x && y >= a.y && x < a.x + a.w && y < a.y + a.h
+}
+
+@derive(Copy, Eq, Show)
+pub struct Place { id: u64, area: Area }
+
+/// The strip of a fork. `whole` is the room its two sides share.
+@derive(Copy, Eq, Show)
+pub struct Bar { knot: u64, axis: Axis, area: Area, whole: Area }
+
+/// Where everything is, in reading order.
+@derive(Eq, Show)
+pub struct Plan { places: Vec<Place>, bars: Vec<Bar> }
+
+pub fn Tree.one(id: u64) -> Tree { Tree { knots: [Knot { up: 0, part: .Leaf { id } }] } }
+
+fn Tree.find(t: Tree, id: u64) -> Option<u64> {
+    for i in 0..t.knots.len() { if t.knots[i].part == (Part.Leaf { id }) { return .Some(i) } }
+    .None
+}
+
+fn Tree.put(mut t: Tree, k: Knot) -> u64 {
+    for i in 1..t.knots.len() { if t.knots[i].part is .Gone { t.knots[i] = k; return i } }
+    t.knots.push(k)
+    t.knots.len() - 1
+}
+
+/// Gives half of tile `id` to a new tile.
+pub fn Tree.split(mut t: Tree, id: u64, axis: Axis, new: u64) {
+    let .Some(at) = t.find(id) else { return }
+    let a = t.put(Knot { up: at, part: .Leaf { id } })
+    let b = t.put(Knot { up: at, part: .Leaf { id: new } })
+    t.knots[at] = Knot { part: .Fork { axis, ratio: 0.5, a, b }, ..t.knots[at] }
+}
+
+/// Takes a tile out. Returns the tile that was next to it, or nothing for the last one, which stays.
+pub fn Tree.close(mut t: Tree, id: u64) -> Option<u64> {
+    let .Some(at) = t.find(id) else { return .None }
+    if at == 0 { return .None }
+    let up = t.knots[at].up
+    let .Fork { a, b, .. } = t.knots[up].part else { return .None }
+    let other = if at == a { b } else { a }
+    let part = t.knots[other].part
+    t.knots[up] = Knot { part, ..t.knots[up] }
+    t.knots[at] = Knot { up: 0, part: .Gone }
+    t.knots[other] = Knot { up: 0, part: .Gone }
+    if part is .Fork { a: x, b: y, .. } {
+        t.knots[x] = Knot { up, ..t.knots[x] }
+        t.knots[y] = Knot { up, ..t.knots[y] }
+    }
+    let next = up
+    while t.knots[next].part is .Fork { a: x, b: y, .. } { next = if at == a { x } else { y } }
+    if t.knots[next].part is .Leaf { id: near } { .Some(near) } else { .None }
+}
+
+/// The length of the first side. Both sides keep their minimum while the room allows it.
+fn first_length(total: f32, ratio: f32) -> f32 {
+    let room = std.f32.max(total - DIVIDER_PT, 0.0)
+    let least = std.f32.min(MIN_TILE_PT, room / 2.0)
+    std.f32.clamp((room * ratio).round(), least, room - least)
+}
+
+/// Lays the tiles out in `whole`.
+pub fn Tree.plan(t: Tree, whole: Area) -> Plan {
+    let p = Plan { places: [], bars: [] }
+    t.lay(0, whole, mut p)
+    p
+}
+
+fn Tree.lay(t: Tree, at: u64, room: Area, mut p: Plan) {
+    match t.knots[at].part {
+        .Gone => {}
+        .Leaf { id } => p.places.push(Place { id, area: room })
+        .Fork { axis, ratio, a, b } => {
+            let (one, line, two) = match axis {
+                .Right => {
+                    let w = first_length(room.w, ratio)
+                    let x = room.x + w + DIVIDER_PT
+                    (Area { w, ..room }, Area { x: room.x + w, w: DIVIDER_PT, ..room }, Area { x, w: std.f32.max(room.x + room.w - x, 0.0), ..room })
+                }
+                .Down => {
+                    let h = first_length(room.h, ratio)
+                    let y = room.y + h + DIVIDER_PT
+                    (Area { h, ..room }, Area { y: room.y + h, h: DIVIDER_PT, ..room }, Area { y, h: std.f32.max(room.y + room.h - y, 0.0), ..room })
+                }
+            }
+            p.bars.push(Bar { knot: at, axis, area: line, whole: room })
+            t.lay(a, one, mut p)
+            t.lay(b, two, mut p)
+        }
+    }
+}
+
+/// Puts a divider under the pointer, as far as the minimum sizes let it go.
+pub fn Tree.drag(mut t: Tree, bar: Bar, x: f32, y: f32) {
+    let .Fork { axis, a, b, .. } = t.knots[bar.knot].part else { return }
+    let (total, at) = match axis { .Right => (bar.whole.w, x - bar.whole.x), .Down => (bar.whole.h, y - bar.whole.y) }
+    let room = total - DIVIDER_PT
+    if room <= 0.0 { return }
+    let ratio = first_length(total, at / room) / room
+    t.knots[bar.knot] = Knot { part: .Fork { axis, ratio, a, b }, ..t.knots[bar.knot] }
+}
+
+/// The divider the pointer would grab.
+pub fn Plan.bar_at(p: Plan, x: f32, y: f32) -> Option<Bar> {
+    for b in p.bars {
+        let near = match b.axis { .Right => std.f32.abs(x - b.area.x), .Down => std.f32.abs(y - b.area.y) }
+        if near <= GRAB_PT && b.whole.contains(x, y) { return .Some(b) }
+    }
+    .None
+}
+
+pub fn Plan.tile_at(p: Plan, x: f32, y: f32) -> Option<u64> {
+    for q in p.places { if q.area.contains(x, y) { return .Some(q.id) } }
+    .None
+}
+
+/// The tile `step` places further in reading order, round and round.
+pub fn Plan.after(p: Plan, id: u64, back: bool) -> u64 {
+    let n = p.places.len()
+    for i in 0..n {
+        if p.places[i].id == id { return p.places[(i + (if back { n - 1 } else { 1u64 })) % n].id }
+    }
+    id
+}
+
+fn overlap(a: f32, al: f32, b: f32, bl: f32) -> f32 { std.f32.min(a + al, b + bl) - std.f32.max(a, b) }
+
+/// The tile that touches `id` on one side; of several, the one with the longest shared edge.
+pub fn Plan.beside(p: Plan, id: u64, way: Way) -> Option<u64> {
+    let from: Option<Area> = .None
+    for q in p.places { if q.id == id { from = .Some(q.area) } }
+    let .Some(f) = from else { return .None }
+    let best: Option<u64> = .None
+    let most: f32 = 0.0
+    for q in p.places {
+        let a = q.area
+        let gap = match way {
+            .Left => f.x - (a.x + a.w), .Right => a.x - (f.x + f.w)
+            .Up => f.y - (a.y + a.h), .Down => a.y - (f.y + f.h)
+        }
+        if std.f32.abs(gap - DIVIDER_PT) > 0.5 { continue }
+        let shared = match way {
+            .Left | .Right => overlap(f.y, f.h, a.y, a.h)
+            .Up | .Down => overlap(f.x, f.w, a.x, a.w)
+        }
+        if shared > most { most = shared; best = .Some(q.id) }
+    }
+    best
+}
+
+/// What a window shortcut does.
+@derive(Copy, Eq, Show)
+pub enum Act { Split { axis: Axis }, Close, Turn { back: bool }, Go { way: Way }, Nth { n: u64 }, Zoom, Flip, Interrupt, Page { what: Want } }
+
+/// Shortcuts of a tile with a web page.
+@derive(Copy, Eq, Show)
+pub enum Want { Address, Reload, Back, Forward, Copy, Cut, Paste }
+
+/// Reads a shortcut for a web page: a browser's, with Cmd on a Mac and Ctrl elsewhere.
+pub fn want_of(code: i32, mods: u32) -> Option<Want> {
+    if (mods & 15u32) != 1u32 { return .None }
+    match code {
+        108 | 76 => .Some(.Address), 114 | 82 => .Some(.Reload), 91 | 123 => .Some(.Back), 93 | 125 => .Some(.Forward)
+        99 | 67 => .Some(.Copy), 120 | 88 => .Some(.Cut), 118 | 86 => .Some(.Paste)
+        _ => .None
+    }
+}
+
+/// Reads a shortcut. On a Mac they are Ghostty's; elsewhere Ctrl belongs to the shell, so Shift joins it.
+pub fn act_of(code: i32, mods: u32, mac: bool) -> Option<Act> {
+    let held = mods & 15u32
+    let c = if code >= 65 && code <= 90 { code + 32 } else { code }
+    if held == 5u32 {
+        if c == ui.engine.HOST_KEY_LEFT { return .Some(.Go { way: .Left }) }
+        if c == ui.engine.HOST_KEY_RIGHT { return .Some(.Go { way: .Right }) }
+        if c == ui.engine.HOST_KEY_UP { return .Some(.Go { way: .Up }) }
+        if c == ui.engine.HOST_KEY_DOWN { return .Some(.Go { way: .Down }) }
+        return .None
+    }
+    if held != 1u32 && held != 3u32 { return .None }
+    if c == ui.engine.HOST_KEY_ENTER { return if mac || held == 3u32 { .Some(.Zoom) } else { .None } }
+    if mac && held == 3u32 { return if c == 100 { .Some(.Split { axis: .Down }) } else { .None } }
+    if !mac && held == 1u32 { return .None }
+    if mac && c == 100 || !mac && c == 111 { return .Some(.Split { axis: .Right }) }
+    if !mac && c == 101 { return .Some(.Split { axis: .Down }) }
+    if c == 119 { return .Some(.Close) }
+    if c == 106 { return .Some(.Flip) }
+    if c == 46 || c == 62 { return .Some(.Interrupt) }
+    if c == 91 || c == 123 { return .Some(.Turn { back: true }) }
+    if c == 93 || c == 125 { return .Some(.Turn { back: false }) }
+    if c >= 49 && c <= 57 { return .Some(.Nth { n: (c - 49).to_u64() }) }
+    .None
+}

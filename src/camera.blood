@@ -1,0 +1,70 @@
+namespace afna
+
+/// The field of view 3Draft uses: 35 degrees.
+const FOV: f64 = 0.6108652381980153
+const PITCH_LIMIT: f64 = 1.55
+/// Farther than this many times the framing distance, a model is only a speck.
+const SPECK: f64 = 8.0
+
+/// A camera that turns round a point, with the same angles as `orbit()` in 3Draft.
+@derive(Copy, Eq, Show)
+pub struct Orbit { center: V3, dist: f64, yaw: f64, pitch: f64, radius: f64 }
+
+@derive(Copy)
+pub struct Lens { eye: V3, forward: V3, right: V3, up: V3 }
+
+/// How far the eye stands to see a ball of this radius with some air around it.
+pub fn framing(radius: f64) -> f64 { radius * 1.25 / std.f64.sin(FOV / 2.0) }
+
+/// Frames the whole model.
+pub fn Orbit.fit(m: Model) -> Orbit {
+    Orbit {
+        center: m.center
+        dist: framing(m.radius)
+        yaw: -0.6
+        pitch: 0.45
+        radius: m.radius
+    }
+}
+
+/// The view saved in the file, or the whole model when there is none. A saved view that would show
+/// the model as a speck is left over from another size of the scene, so the model is framed instead.
+pub fn Orbit.home(m: Model) -> Orbit {
+    let .Some(s) = m.saved else { return Orbit.fit(m) }
+    if s.dist > framing(m.radius) * SPECK { return Orbit.fit(m) }
+    Orbit {
+        center: s.center
+        dist: s.dist
+        yaw: s.yaw
+        pitch: std.f64.clamp(s.pitch, -PITCH_LIMIT, PITCH_LIMIT)
+        radius: m.radius
+    }
+}
+
+pub fn Orbit.lens(o: Orbit) -> Lens {
+    let (sy, cy) = (std.f64.sin(o.yaw), std.f64.cos(o.yaw))
+    let (sp, cp) = (std.f64.sin(o.pitch), std.f64.cos(o.pitch))
+    let dir = v3(-sy * cp, sp, cy * cp)
+    let up = v3(sy * sp, cp, -cy * sp)
+    let forward = scale(dir, -1.0)
+    Lens { eye: add(o.center, scale(dir, o.dist)), forward, right: cross(forward, up), up }
+}
+
+/// Pixels per unit of slope, for a picture `size` pixels along its shorter side.
+pub fn focal(size: f64) -> f64 { size / 2.0 / std.f64.tan(FOV / 2.0) }
+
+pub fn Orbit.turned(o: Orbit, yaw: f64, pitch: f64) -> Orbit {
+    Orbit { yaw: o.yaw + yaw, pitch: std.f64.clamp(o.pitch + pitch, -PITCH_LIMIT, PITCH_LIMIT), ..o }
+}
+
+/// Moves closer (`by` below 1) or away.
+pub fn Orbit.zoomed(o: Orbit, by: f64) -> Orbit {
+    Orbit { dist: std.f64.clamp(o.dist * by, o.radius * 0.01, o.radius * 200.0), ..o }
+}
+
+/// Slides the picture by `dx`, `dy` points in a pane `size` points along its shorter side.
+pub fn Orbit.slid(o: Orbit, dx: f64, dy: f64, size: f64) -> Orbit {
+    let k = o.dist / focal(std.f64.max(size, 1.0))
+    let l = o.lens()
+    Orbit { center: add(o.center, add(scale(l.right, -dx * k), scale(l.up, dy * k))), ..o }
+}

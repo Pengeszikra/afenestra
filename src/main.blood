@@ -1,0 +1,414 @@
+namespace afna
+
+pub const VERSION: str = "26.12.31001"
+
+const USAGE: str = """
+Afenestra: a terminal with tiles, where a tile can also show a 3D scene or a program.
+
+  afna                       open the window: one tile with your shell
+  afna SCENE.3draft          edit a scene in Bloo3D-Ray
+  afna [--light] PROGRAM [ARGUMENTS]
+                                run a program that draws with SDL2 and OpenGL; --light gives it
+                                one pixel a point, which is faster
+  afna web [--light] [ADDRESS]
+                                a web page in Blood Browser; an https:// address needs no "web"
+
+In a shell inside Afenestra the last three use that shell's tile, and the terminal is back when they end.
+Elsewhere they open a window. "afna open SCENE" and "afna run PROGRAM" say which one you mean.
+
+  afna --version | --help
+
+  --view                        show scenes in the built-in viewer, without the editor
+  --run COMMAND                 type a command into the shell at the start
+  --screenshot OUT.png          draw one picture without a window, and quit
+
+The editor is the bloo3D-ray checkout beside this one, or the one BLOO3D_RAY names. Without it, or
+with --view, a viewer shows the scene and reads it again whenever its file changes.
+
+Keys on macOS (elsewhere)
+  Cmd+D  (Ctrl+Shift+O)             split to the right
+  Shift+Cmd+D  (Ctrl+Shift+E)       split down
+  Cmd+W  (Ctrl+Shift+W)             close the tile
+  Cmd+Alt+arrows  (Ctrl+Alt+arrows) go to the tile on that side
+  Cmd+[ and Cmd+]  (Ctrl+Shift)     go to the previous, the next tile
+  Cmd+1 to Cmd+9  (Ctrl+Shift)      go to a tile by its number
+  Shift+Cmd+Enter  (Ctrl+Shift+Enter)  fill the window with the tile, and back
+  Cmd+J  (Ctrl+Shift+J)             the terminal behind the picture, and back
+  Cmd+.  (Ctrl+Shift+.)             send Ctrl+C to the tile's shell, which ends a program
+
+On a web page
+  Cmd+L  (Ctrl+L)                   type an address, or words to search for
+  Cmd+[ and Cmd+]  (Ctrl)           back, forward
+  Cmd+R  (Ctrl+R)                   load the page again
+
+The editor has its own keys: ? shows them. In the viewer:
+  drag               turn          arrows    turn
+  right or Shift drag  move        + and -   closer, away
+  wheel              closer, away  0         the saved view
+  q or Escape        close         F         the whole model
+"""
+
+/// Four plates, one for each pane of the logo: what the viewer starts from.
+const WELCOME: str = r##"{"format":"3draft-scene","version":3,"name":"Afenestra","palette":[{"name":"blood","color":"#cc0000"},{"name":"steel","color":"#8d97a5"},{"name":"night","color":"#2b313c"}],"prototypes":{"box":{"lods":[{"pos":[-0.5,-0.5,-0.5,0.5,-0.5,-0.5,0.5,0.5,-0.5,-0.5,0.5,-0.5,-0.5,-0.5,0.5,0.5,-0.5,0.5,0.5,0.5,0.5,-0.5,0.5,0.5],"faces":[[4,5,6,7],[1,0,3,2],[1,2,6,5],[0,4,7,3],[3,7,6,2],[0,1,5,4]],"mats":["steel"],"faceMats":[0,6]}]}},"objects":[{"name":"base","mesh":{"pos":[-2.2,-0.3,-2.2,2.2,-0.3,-2.2,2.2,0,-2.2,-2.2,0,-2.2,-2.2,-0.3,2.2,2.2,-0.3,2.2,2.2,0,2.2,-2.2,0,2.2],"faces":[[4,5,6,7],[1,0,3,2],[1,2,6,5],[0,4,7,3],[3,7,6,2],[0,1,5,4]],"mats":["night"],"faceMats":[0,6]}},{"name":"terminal","proto":"box","at":[-1.05,0.8,-1.05],"scale":1.6,"mats":{"steel":"blood"}},{"name":"scene","proto":"box","at":[1.05,0.5,-1.05],"scale":1,"rot":[0,0.785]},{"name":"code","proto":"box","at":[-1.05,0.5,1.05],"scale":1,"rot":[0,0.785]},{"name":"web","proto":"box","at":[1.05,0.8,1.05],"scale":1.6,"mats":{"steel":"blood"}}]}"##
+
+const TITLE_BAR_PT: f32 = 32.0
+const FRAME_NS: u64 = 8_000_000
+const WATCH_NS: u64 = 300_000_000
+const REST_NS: u64 = 150_000_000
+const EVENTS: u64 = 64
+
+struct Options {
+    scene: Option<str> = .None
+    run: str = ""
+    screenshot: Option<str> = .None
+    send: bool = false
+    view: bool = false
+    help: bool = false
+    version: bool = false
+}
+
+@derive(Eq, Show)
+struct BadUsage { why: str }
+
+fn parse_args(args: [str]) -> Options fails { BadUsage } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--help" || a == "-h" { o.help = true; continue }
+        if a == "--version" || a == "-V" { o.version = true; continue }
+        if a == "--view" { o.view = true; continue }
+        if a == "--run" || a == "--screenshot" {
+            if i >= args.len() { fail BadUsage { why: "$a needs a value" } }
+            if a == "--run" { o.run = args[i].clone() } else { o.screenshot = .Some(args[i].clone()) }
+            i += 1
+            continue
+        }
+        if a == "open" && !o.send && o.scene is .None { o.send = true; continue }
+        if a.starts_with("-") { fail BadUsage { why: "unknown option $a" } }
+        if o.scene is .Some(_) { fail BadUsage { why: "only one scene can be open" } }
+        o.scene = .Some(a)
+    }
+    if o.send && o.scene is .None { fail BadUsage { why: "open needs a scene file" } }
+    o
+}
+
+fn scale_of(sh: ui.Window, headless: bool) -> f32 needs { ui.WindowHost } {
+    if headless { return 2.0 }
+    let .Some(d) = sh.window_display() else { return 1.0 }
+    if std.f32.is_finite(d.scale) && d.scale > 0.0 { d.scale } else { 1.0 }
+}
+
+fn measure(sh: ui.Window, headless: bool) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let base = ui.terminal.CellMetrics { scale_factor: scale_of(sh, headless), ..ui.terminal.CellMetrics.default_mono() }
+    let ten = sh.measure_text("MMMMMMMMMM", FONT_PT, ui.FACE_MONO, "")
+    if std.f32.is_finite(ten) && ten >= 20.0 { base.cell_w = ten / 10.0 }
+    if sh.font_metrics(FONT_PT, ui.FACE_MONO) is .Some(m) {
+        if m.valid() && m.line_h() >= 8.0 {
+            base.cell_h = m.line_h() * 1.12
+            base.ascent = m.ascent
+            base.descent = m.descent
+        }
+    }
+    base
+}
+
+/// `afna open`: leaves the path for the Afenestra this shell runs in.
+fn send_scene(name: str, mailbox: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let path = std.sys.Fs.resolve(name)?
+        if load(path) is .Err(why) { std.sys.Stdio.eprintln("afna: $why"); return 1 }
+        std.sys.Fs.write_atomic(mailbox, std.bytes.of_str(path))?
+        0
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("afna: $name: cannot be opened"); 1 }
+    }
+}
+
+/// The room a hidden editor window gets: as large as the screen, so its tile can grow.
+fn screen_of(b: Board, sh: ui.Window) -> (u64, u64) needs { ui.WindowHost } {
+    let (w, h) = (b.w, b.h)
+    if sh.window_display() is .Some(d) {
+        w = std.f32.max(w, d.visible_rect().w)
+        h = std.f32.max(h, d.visible_rect().h)
+    }
+    (std.f32.clamp(w, 480.0, 2560.0).to_u64(), std.f32.clamp(h, 320.0, 1600.0).to_u64())
+}
+
+/// What a new tile needs to know.
+struct Seed { base: str, metrics: ui.terminal.CellMetrics, icons: bool, plain: bool, next: u64 = 0 }
+
+/// Puts a shell in the place the tree already has for tile `id`.
+fn grow(
+    mut b: Board, mut shells: Vec<ui.terminal.LocalSession>, seed: Seed, id: u64, cwd: str, now: u64
+) needs { std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let plan = b.tree.plan(b.room())
+    let body = b.room()
+    for p in plan.places { if p.id == id { body = inner(p.area, plan.places.len() > 1) } }
+    let size = seed.metrics.grid_for(body.w, body.h)
+    let mailbox = "${seed.base}-$id.open"
+    shells.push(start_shell(mailbox, cwd, size)?)
+    b.tiles.push(Tile.new(id, mailbox, seed.metrics, size, seed.icons, seed.plain))
+    b.focus = id
+    b.zoom = false
+    b.arrange(now)
+}
+
+/// Takes a tile away. Its neighbour gets the room, and the keyboard if the tile had it.
+fn drop_tile(mut b: Board, mut shells: Vec<ui.terminal.LocalSession>, i: u64, mut sh: ui.Window, now: u64)
+needs { ui.WindowHost, std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let id = b.tiles[i].id
+    b.tiles[i].clear(mut sh)
+    let _ = try b.tiles.remove(i)
+    match move try shells.remove(i) {
+        .Ok(shell) => { let _ = shell.kill_and_close() }
+        .Err(_) => {}
+    }
+    let near = b.tree.close(id)
+    if b.focus == id { b.zoom = false; b.focus = near ?? id }
+    b.arrange(now)
+}
+
+/// Runs a window shortcut.
+fn perform(act: Act, mut b: Board, mut shells: Vec<ui.terminal.LocalSession>, mut seed: Seed, mut sh: ui.Window, now: u64)
+needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+    let .Some(i) = b.index(b.focus) else { return }
+    let to: Option<u64> = match act {
+        .Split { axis } => {
+            seed.next += 1
+            let new = seed.next
+            let from = b.focus
+            b.tree.split(from, axis, new)
+            let cwd = folder_of(b.tiles[i].mailbox) ?? std.sys.Env.var("HOME") ?? "/"
+            if (try grow(mut b, mut shells, seed, new, cwd, now)) is .Err(_) {
+                let _ = b.tree.close(new)
+                b.arrange(now)
+                b.tiles[i].warn("Another shell could not be started.")
+            }
+            return
+        }
+        .Close => { if b.tiles[i].lets_go(now) { drop_tile(mut b, mut shells, i, mut sh, now) }; return }
+        .Zoom => { b.zoom = !b.zoom; b.arrange(now); return }
+        .Flip => {
+            if b.tiles[i].r.shows() || b.tiles[i].viewing { b.tiles[i].flip = !b.tiles[i].flip }
+            return
+        }
+        .Page { what } => { if b.tiles[i].f.addr.on { b.tiles[i].want(what, sh) }; return }
+        .Interrupt => { let _ = try shells[i].send(std.bytes.of_str("\x03")); return }
+        .Turn { back } => .Some(b.plan.after(b.focus, back))
+        .Go { way } => b.plan.beside(b.focus, way)
+        .Nth { n } => if n < b.plan.places.len() { .Some(b.plan.places[n].id) } else { .None }
+    }
+    if to is .Some(id) {
+        if id != b.focus { b.focus = id; b.zoom = false; b.arrange(now) }
+    }
+}
+
+fn run(o: Options) -> u8 needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+    let headless = o.screenshot is .Some(_)
+    let mode = if headless { ui.SurfaceMode.Headless { scale: .Retina2x } } else {
+        // `tabbed` leaves Cmd+W to the tiles.
+        ui.SurfaceMode.Standard { start_hidden: true, tabbed: true, min_w_pt: 480.0, min_h_pt: 320.0 }
+    }
+    let (w, h): (f32, f32) = (1180.0, 720.0)
+    let sh = ui.Window.open(w, h, "Afenestra", .Dark, mode)
+    if !sh.is_open() { std.sys.Stdio.eprintln("afna: the window could not be opened"); return 1 }
+    defer sh.close()
+
+    let started = std.sys.Clock.now()
+    // On a Mac the window's buttons lie over the content.
+    let b = Board.new(w, h, if !headless && std.os.target() is .MacOs { TITLE_BAR_PT } else { 0.0 })
+    let shells: Vec<ui.terminal.LocalSession> = []
+    let temp = std.sys.Env.var("XDG_RUNTIME_DIR") ?? std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let seed = Seed {
+        base: std.path.join(temp, "afna-${std.sys.Clock.wall().ns}")
+        metrics: measure(sh, headless), icons: sh.has_cap(ui.CAP_ICONS), plain: o.view
+    }
+    let here = (try std.sys.Fs.resolve(".")).unwrap_or("/")
+    let cwd = if here == "/" { std.sys.Env.var("HOME") ?? "/" } else { here }
+    if (try grow(mut b, mut shells, seed, 0, cwd, started)) is .Err(_) {
+        for s in move shells { let _ = s.kill_and_close() }
+        std.sys.Stdio.eprintln("afna: your shell could not be started")
+        return 1
+    }
+    let (wide, high) = screen_of(b, sh)
+    if o.scene is .Some(name) { b.tiles[0].open((try std.sys.Fs.resolve(name)).unwrap_or(name.clone()), wide, high) }
+    if !o.run.is_empty() { let _ = try shells[0].send(std.bytes.of_str("${o.run}\n")) }
+
+    let scene = ui.Scene.open<u8>(512, w, h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let rx = std.bytes.Bytes.with_capacity(65536)
+    let hand = Hand {}
+    let events = std.buf.filled(EVENTS, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+    let open = true
+    let shown = false
+    let laid = (w, h)
+    let named = ""
+    let looked: u64 = 0
+    let drawn: u64 = 0
+    let busy_ns = started
+    let code: u8 = 0
+    while open {
+        let now = std.sys.Clock.now()
+        let heard = false
+        let look = now - looked >= WATCH_NS
+        if look { looked = now }
+        for i in 0..b.tiles.len() {
+            if !b.tiles[i].ended && !listen(mut b.tiles[i], mut shells[i], mut sh, mut rx, now, mut heard) { b.tiles[i].ended = true }
+            if look { b.tiles[i].look_around(wide, high, now) }
+            b.tiles[i].admit(now)
+            b.tiles[i].attend(mut sh)
+        }
+        if heard { busy_ns = now }
+        b.settle(now)
+        if headless {
+            // Long enough for a login shell to start, run a command and be heard.
+            if now - started >= 5_000_000_000 || b.tiles[0].ended && !b.tiles[0].r.on() { break }
+            obey(mut b.tiles[0], mut shells[0], mut sh, now)
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        // A tile goes with its shell, unless the editor or a program still holds it.
+        let at: u64 = 0
+        while at < b.tiles.len() {
+            if b.tiles[at].ended && !b.tiles[at].r.on() && !b.tiles[at].rest.on() { drop_tile(mut b, mut shells, at, mut sh, now) } else { at += 1 }
+        }
+        if b.tiles.is_empty() { break }
+
+        let restless = false
+        for t in b.tiles { if t.s.rough || t.f.pane.dirty || t.f.pane.has_pending_snapshot() { restless = true } }
+        let wait: u64 = if heard { 0 } else if restless || now - busy_ns < 500_000_000 { 4 } else { 16 }
+        let count = sh.poll(wait, mut std.buf.slice_mut(mut events, 0, EVENTS))
+        for i in 0..count {
+            let t = std.sys.Clock.now()
+            busy_ns = t
+            if !on_event(events.get(i), mut b, mut hand, sh, t) { open = false }
+            for act in std.mem.replace(mut b.todo, []) { perform(act, mut b, mut shells, mut seed, mut sh, t) }
+            b.settle(t)
+        }
+        if b.tiles.is_empty() { break }
+        if !open {
+            open = false
+            let t = std.sys.Clock.now()
+            for i in 0..b.tiles.len() { if !b.tiles[i].lets_go(t) { open = true } }
+            if !open { break }
+        }
+
+        let t = std.sys.Clock.now()
+        for i in 0..b.tiles.len() { obey(mut b.tiles[i], mut shells[i], mut sh, t) }
+        if t - drawn < FRAME_NS && shown { continue }
+        let dirty = false
+        for i in 0..b.tiles.len() {
+            if b.tiles[i].f.pane.has_pending_snapshot() { b.tiles[i].f.pane.flush_snapshot() }
+            b.tiles[i].f.pane.tick(t, mut b.tiles[i].actions)
+            obey(mut b.tiles[i], mut shells[i], mut sh, t)
+            if b.tiles[i].f.pane.has_pending_media_sync() { b.tiles[i].f.pane.sync_gpu_media(mut sh) }
+            let rested = t - b.tiles[i].s.moved_ns >= REST_NS
+            if b.tiles[i].f.front == .Viewer && !b.tiles[i].f.hidden && (b.tiles[i].s.stale || b.tiles[i].s.rough && rested) {
+                b.tiles[i].s.paint(mut b.tiles[i].f, mut sh, rested)
+                b.tiles[i].f.pane.dirty = true
+            }
+            // What is behind a zoomed tile, or a terminal behind a picture, is drawn when it comes back.
+            if b.tiles[i].f.pane.dirty && !b.tiles[i].f.hidden { dirty = true }
+            b.tiles[i].f.pane.dirty = false
+        }
+        if dirty || !shown || sh.has_pending_submit() {
+            if laid != (b.w, b.h) {
+                laid = (b.w, b.h)
+                scene.input_with(mut b, .Resize { width: b.w, height: b.h }, draw, ignore)
+            }
+            scene.invalidate()
+            let kind = scene.step_host_with(b, mut sh, draw)
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+            for i in 0..b.tiles.len() { b.tiles[i].f.pane.mark_presented() }
+            sync_ime(b, mut sh)
+            drawn = t
+        }
+        if named != b.title { named = b.title.clone(); let _ = sh.set_title(named) }
+        let _ = sh.set_cursor(pointer_shape(b, hand))
+        if !shown { sh.set_visible(true); shown = true }
+    }
+    if o.screenshot is .Some(path) {
+        let t = std.sys.Clock.now()
+        b.tiles[0].f.pane.flush_snapshot()
+        b.tiles[0].f.pane.tick(t, mut b.tiles[0].actions)
+        if b.tiles[0].f.front == .Viewer { b.tiles[0].s.paint(mut b.tiles[0].f, mut sh, true) }
+        let kind = scene.step_host_with(b, mut sh, draw)
+        let _ = sh.present_offscreen(mut scene, kind, false)
+        if !sh.screenshot(path) { std.sys.Stdio.eprintln("afna: $path could not be written"); code = 1 }
+    }
+    for i in 0..b.tiles.len() { b.tiles[i].clear(mut sh) }
+    for s in move shells { let _ = s.kill_and_close() }
+    code
+}
+
+fn ignore(mut _b: Board, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> { move cmds }
+
+/// An empty stage, for the type checker: a test makes sure the welcome scene can be read.
+fn blank_model() -> Model {
+    Model { name: "", tris: [], faces: 0, objects: 0, center: v3(0.0, 0.0, 0.0), radius: 1.0, background: BACKDROP, saved: .None }
+}
+
+/// One word for a shell to read, whatever is in it.
+pub fn quoted(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
+
+/// This command again, for the shell of a new window.
+fn again(verb: str, given: [str]) -> str needs { std.sys.Process } {
+    let line = "${quoted((try std.sys.Process.self_path()).unwrap_or("afna"))} $verb"
+    for a in given { line = "$line ${quoted(a)}" }
+    line
+}
+
+/// Whether the command line names a program to run, rather than a scene.
+fn is_program(given: [str]) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if given.len == 0 || given[0].starts_with("-") || given[0] == "open" { return false }
+    if given[0].ends_with(".3draft") || given[0].ends_with(".json") { return false }
+    let .Some(path) = find_program(given[0]) else { return false }
+    try {
+        let real = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
+        real.kind == .File && (real.mode & 73u16) != 0u16
+    } catch { _ => false }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost } {
+        let all = std.os.args()
+        let given = all[0..all.len()]
+        let web = given.len > 0 && (given[0] == "web" || given[0].starts_with("https://") || given[0].starts_with("http://"))
+        if web {
+            if given[0] == "web" { given = given[1..given.len] }
+            std.sys.Process.ignore_sigpipe()
+            if std.sys.Env.var(MAILBOX) is .Some(_) { return run_web(given) }
+            return run(Options { run: again("web", given) })
+        }
+        let named = given.len > 0 && given[0] == "run"
+        if named { given = given[1..given.len] }
+        let mailbox = std.sys.Env.var(MAILBOX)
+        let start = Options {}
+        if named || given.len > 0 && given[0] == "--light" || is_program(given) {
+            // Outside Afenestra, a new window runs the same command.
+            if mailbox is .Some(_) || given.len == 0 { return run_guest(given) }
+            start.run = again("run", given)
+            std.sys.Process.ignore_sigpipe()
+            return run(start)
+        }
+        std.sys.Process.ignore_sigpipe()
+        if given.len == 1 && given[0] == "--paint" { return relay() }
+        let parsed = try parse_args(given)
+        match move parsed {
+            .Err(e) => { std.sys.Stdio.eprintln("afna: ${e.why}\nTry afna --help"); 2 }
+            .Ok(o) => {
+                if o.help { let _ = try std.sys.Stdio.write_out(USAGE); return 0 }
+                if o.version { let _ = try std.sys.Stdio.write_out("afna $VERSION\n"); return 0 }
+                if mailbox is .Some(m) {
+                    if o.scene is .Some(name) {
+                        if !o.view && o.run.is_empty() && o.screenshot is .None { return send_scene(name, m) }
+                    }
+                }
+                run(o)
+            }
+        }
+    }
+}

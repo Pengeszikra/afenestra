@@ -1,0 +1,20 @@
+[package]
+name = "rafna"
+version = "26.12.31001"
+edition = "2021"
+description = "Afenestra's Rust terminal workspace with split panes and an optional afna graphics bridge"
+license = "MIT"
+repository = "https://github.com/Pengeszikra/afenestra"
+readme = "README.md"
+keywords = ["terminal", "shell", "3draft", "tiling"]
+categories = ["command-line-utilities"]
+include = ["rust/**", "README.md", "LICENSE", "DISCLAIMER*.md", "assets/afenestra.svg"]
+
+[[bin]]
+name = "rafna"
+path = "rust/main.rs"
+
+[dependencies]
+portable-pty = "0.9"
+vt100 = "0.16"
+crossterm = "0.29"

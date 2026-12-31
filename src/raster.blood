@@ -1,0 +1,158 @@
+namespace afna
+
+/// A picture being drawn: sRGB RGBA pixels with a depth for each.
+pub struct Canvas { w: u64, h: u64, rgba: Vec<u8>, depth: Vec<f64> }
+
+/// A corner on the picture. `inv` is one over the depth, which is linear across the picture.
+@derive(Copy)
+struct Corner { x: f64, y: f64, inv: f64 }
+
+pub fn Canvas.new() -> Canvas { Canvas { w: 0, h: 0, rgba: [], depth: [] } }
+
+fn Canvas.reset(mut c: Canvas, w: u64, h: u64, bg: Rgb) {
+    if c.w != w || c.h != h {
+        c.w = w
+        c.h = h
+        c.rgba = Vec.filled(w * h * 4, 255u8)
+        c.depth = Vec.filled(w * h, 0.0)
+    }
+    for i in 0..(w * h) {
+        c.rgba[4 * i] = bg.r
+        c.rgba[4 * i + 1] = bg.g
+        c.rgba[4 * i + 2] = bg.b
+        c.depth[i] = 0.0
+    }
+}
+
+pub fn Canvas.pixel(c: Canvas, x: u64, y: u64) -> Rgb {
+    let i = 4 * (y * c.w + x)
+    Rgb { r: c.rgba[i], g: c.rgba[i + 1], b: c.rgba[i + 2] }
+}
+
+fn channel(x: u8, k: f64) -> f64 { std.f64.min(x.to_f64() * k, 255.0) }
+
+@inline
+fn over(from: u8, to: f64, alpha: f64) -> u8 { (from.to_f64() * (1.0 - alpha) + to * alpha + 0.5).to_u8() }
+
+/// Fills one triangle. Solid faces write depth; see-through ones only look at it.
+fn Canvas.fill(mut c: Canvas, p: Corner, q: Corner, r: Corner, red: f64, green: f64, blue: f64, alpha: f64) {
+    let area = (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+    if !(std.f64.abs(area) > 1e-9) { return }
+    let (fw, fh) = (c.w.to_f64(), c.h.to_f64())
+    let x0 = std.f64.max(std.f64.min(p.x, std.f64.min(q.x, r.x)), 0.0)
+    let x1 = std.f64.min(std.f64.max(p.x, std.f64.max(q.x, r.x)), fw)
+    let y0 = std.f64.max(std.f64.min(p.y, std.f64.min(q.y, r.y)), 0.0)
+    let y1 = std.f64.min(std.f64.max(p.y, std.f64.max(q.y, r.y)), fh)
+    if x0 >= x1 || y0 >= y1 { return }
+    // Weights of q and r, and how they change from one pixel to the next.
+    let qx = (r.y - p.y) / area
+    let qy = -(r.x - p.x) / area
+    let rx = -(q.y - p.y) / area
+    let ry = (q.x - p.x) / area
+    let solid = alpha >= 0.999
+    let last_x = std.num.min(x1.to_u64() + 1, c.w)
+    let last_y = std.num.min(y1.to_u64() + 1, c.h)
+    for y in y0.to_u64()..last_y {
+        let sx = x0.to_u64().to_f64() + 0.5 - p.x
+        let sy = y.to_f64() + 0.5 - p.y
+        let wq = sx * qx + sy * qy
+        let wr = sx * rx + sy * ry
+        let i = y * c.w + x0.to_u64()
+        for _ in x0.to_u64()..last_x {
+            if wq >= 0.0 && wr >= 0.0 && wq + wr <= 1.0 {
+                let inv = p.inv + wq * (q.inv - p.inv) + wr * (r.inv - p.inv)
+                if inv > c.depth[i] {
+                    let at = 4 * i
+                    if solid {
+                        c.depth[i] = inv
+                        c.rgba[at] = red.to_u8()
+                        c.rgba[at + 1] = green.to_u8()
+                        c.rgba[at + 2] = blue.to_u8()
+                    } else {
+                        c.rgba[at] = over(c.rgba[at], red, alpha)
+                        c.rgba[at + 1] = over(c.rgba[at + 1], green, alpha)
+                        c.rgba[at + 2] = over(c.rgba[at + 2], blue, alpha)
+                    }
+                }
+            }
+            wq += qx
+            wr += rx
+            i += 1
+        }
+    }
+}
+
+/// Lamp over the camera's left shoulder, plus a sky brighter than the ground. Both sides of a
+/// face are lit, so a model with a face turned inside out still reads.
+fn light(t: Tri, l: Lens) -> f64 {
+    if t.ink.glows { return 1.0 }
+    let n = if dot(t.n, sub(l.eye, t.a)) < 0.0 { scale(t.n, -1.0) } else { t.n }
+    let lamp = unit(add(scale(l.forward, -1.0), add(scale(l.up, 0.7), scale(l.right, -0.5))))
+    0.42 + 0.12 * n.y + 0.52 * std.f64.max(dot(n, lamp), 0.0)
+}
+
+fn draw_tri(mut c: Canvas, t: Tri, l: Lens, k: f64, near: f64) {
+    let world = [t.a, t.b, t.c]
+    let cam = [v3(0.0, 0.0, 0.0); 3]
+    let behind: u64 = 0
+    for i in 0..3u64 {
+        let d = sub(world[i], l.eye)
+        cam[i] = v3(dot(d, l.right), dot(d, l.up), dot(d, l.forward))
+        if cam[i].z < near { behind += 1 }
+    }
+    if behind == 3 { return }
+    // Cut off what is behind the eye: a corner there would land on the wrong side.
+    let poly = [v3(0.0, 0.0, 0.0); 4]
+    let n: u64 = 0
+    for i in 0..3u64 {
+        let p = cam[i]
+        let q = cam[(i + 1) % 3]
+        if p.z >= near { poly[n] = p; n += 1 }
+        if (p.z >= near) != (q.z >= near) {
+            poly[n] = add(p, scale(sub(q, p), (near - p.z) / (q.z - p.z)))
+            n += 1
+        }
+    }
+    let (cx, cy) = (c.w.to_f64() / 2.0, c.h.to_f64() / 2.0)
+    let at = [Corner { x: 0.0, y: 0.0, inv: 0.0 }; 4]
+    for i in 0..n {
+        let inv = 1.0 / poly[i].z
+        at[i] = Corner { x: cx + poly[i].x * inv * k, y: cy - poly[i].y * inv * k, inv }
+    }
+    let shade = light(t, l)
+    let (r, g, b) = (channel(t.ink.rgb.r, shade), channel(t.ink.rgb.g, shade), channel(t.ink.rgb.b, shade))
+    for i in 2..n { c.fill(at[0], at[i - 1], at[i], r, g, b, t.ink.alpha) }
+}
+
+/// Draws `m` into a `w` by `h` picture. The same input always gives the same pixels.
+pub fn render(m: Model, cam: Orbit, w: u64, h: u64, mut c: Canvas) {
+    c.reset(w, h, m.background)
+    if w == 0 || h == 0 { return }
+    let l = cam.lens()
+    let k = focal(std.num.min(w, h).to_f64())
+    let near = cam.dist * 0.002
+    for t in m.tris {
+        if t.ink.alpha >= 0.999 { draw_tri(mut c, t, l, k, near) }
+    }
+    for t in m.tris {
+        if t.ink.alpha > 0.001 && t.ink.alpha < 0.999 { draw_tri(mut c, t, l, k, near) }
+    }
+}
+
+/// Averages each 2 by 2 block of `from`, which smooths the edges.
+pub fn halve(from: Canvas, mut out: Vec<u8>) {
+    let (w, h) = (from.w / 2, from.h / 2)
+    if out.len() != w * h * 4 { out = Vec.filled(w * h * 4, 255u8) }
+    let row = from.w * 4
+    for y in 0..h {
+        for x in 0..w {
+            let i = 2 * y * row + 8 * x
+            let o = 4 * (y * w + x)
+            for k in 0..3u64 {
+                let sum = from.rgba[i + k].to_u32() + from.rgba[i + k + 4].to_u32()
+                    + from.rgba[i + k + row].to_u32() + from.rgba[i + k + row + 4].to_u32()
+                out[o + k] = ((sum + 2u32) / 4u32).to_u8()
+            }
+        }
+    }
+}

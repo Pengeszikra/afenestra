@@ -1,0 +1,354 @@
+namespace afna
+
+/// A point or direction. Y is up, as in every 3Draft model.
+@derive(Copy, Eq, Show)
+pub struct V3 { x: f64, y: f64, z: f64 }
+
+pub fn v3(x: f64, y: f64, z: f64) -> V3 { V3 { x, y, z } }
+pub fn add(a: V3, b: V3) -> V3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn sub(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn scale(a: V3, k: f64) -> V3 { v3(a.x * k, a.y * k, a.z * k) }
+pub fn dot(a: V3, b: V3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn cross(a: V3, b: V3) -> V3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+pub fn unit(a: V3) -> V3 {
+    let n = std.f64.sqrt(dot(a, a))
+    if n > 1e-30 { scale(a, 1.0 / n) } else { v3(0.0, 0.0, 0.0) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rgb { r: u8, g: u8, b: u8 }
+
+/// How a face looks: its colour, how much of it covers what is behind, and whether it glows.
+@derive(Copy, Eq, Show)
+pub struct Ink { rgb: Rgb, alpha: f64 = 1.0, glows: bool = false }
+
+@derive(Copy)
+pub struct Tri { a: V3, b: V3, c: V3, n: V3, ink: Ink }
+
+/// The view saved in a scene file (`view.cam`).
+@derive(Copy)
+pub struct SavedView { center: V3, dist: f64, yaw: f64, pitch: f64 }
+
+/// A scene ready to draw: triangles in world space.
+pub struct Model {
+    name: str
+    tris: Vec<Tri>
+    faces: u64
+    objects: u64
+    center: V3
+    radius: f64
+    background: Rgb
+    saved: Option<SavedView>
+}
+
+/// Why a file is not a scene Afenestra can draw.
+@derive(Eq, Show)
+pub enum BadScene {
+    NotJson { at: u64 }
+    NotScene { format: str }
+    Empty
+}
+
+pub fn BadScene.message(e: BadScene) -> str {
+    match e {
+        .NotJson { at } => "not valid JSON (byte $at)",
+        .NotScene { format } => if format.is_empty() { "not a 3draft-scene file" } else { "a $format file, not a 3draft-scene" },
+        .Empty => "no faces to draw",
+    }
+}
+
+const BACKDROP: Rgb = Rgb { r: 20u8, g: 22u8, b: 28u8 }
+const PLAIN: Rgb = Rgb { r: 154u8, g: 160u8, b: 170u8 }
+
+struct Paint { name: str, ink: Ink }
+struct Face { v: Vec<u64>, mat: str, color: Option<Rgb> }
+struct Mesh { points: Vec<V3>, faces: Vec<Face> }
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    .None
+}
+
+/// Reads `#rgb` and `#rrggbb`.
+pub fn parse_color(s: str) -> Option<Rgb> {
+    if !(s.len() == 4 || s.len() == 7) || s.byte(0) != 35u8 { return .None }
+    let d: Vec<u8> = []
+    for i in 1..s.len() {
+        let .Some(x) = hex_digit(s.byte(i)) else { return .None }
+        d.push(x)
+    }
+    if d.len() == 3 {
+        return .Some(Rgb { r: d[0] * 17u8, g: d[1] * 17u8, b: d[2] * 17u8 })
+    }
+    .Some(Rgb { r: d[0] * 16u8 + d[1], g: d[2] * 16u8 + d[3], b: d[4] * 16u8 + d[5] })
+}
+
+fn num(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    let .Some(x) = v.get_view(key) else { return fallback }
+    x.as_f64() ?? fallback
+}
+
+fn text(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+fn color_of(v: std.json.Value) -> Option<Rgb> {
+    let .Some(s) = v.as_str() else { return .None }
+    parse_color(s)
+}
+
+fn vec3_of(v: std.json.Value) -> Option<V3> {
+    if v.len() < 3 { return .None }
+    let .Some(x) = v.at_view(0) else { return .None }
+    let .Some(y) = v.at_view(1) else { return .None }
+    let .Some(z) = v.at_view(2) else { return .None }
+    .Some(v3(x.as_f64() ?? 0.0, y.as_f64() ?? 0.0, z.as_f64() ?? 0.0))
+}
+
+fn read_palette(root: std.json.Value) -> Vec<Paint> {
+    let out: Vec<Paint> = []
+    let .Some(list) = root.get_view("palette") else { return out }
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let .Some(p) = list.at_view(i) else { continue }
+        out.push(Paint {
+            name: text(p, "name")
+            ink: Ink {
+                rgb: parse_color(text(p, "color")) ?? PLAIN
+                alpha: std.f64.clamp(num(p, "alpha", 1.0), 0.0, 1.0)
+                glows: num(p, "emit", 0.0) > 0.0
+            }
+        })
+    }
+    out
+}
+
+fn read_indices(v: std.json.Value, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { continue }
+        let .Some(at) = x.as_u64() else { continue }
+        if at < count { out.push(at) }
+    }
+    out
+}
+
+/// Version 1 and 2: `positions` are triples and every face carries its own material and colour.
+fn read_loose_mesh(m: std.json.Value) -> Mesh {
+    let mesh = Mesh { points: [], faces: [] }
+    if m.get_view("positions") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(p) = list.at_view(i) else { continue }
+            mesh.points.push(vec3_of(p) ?? v3(0.0, 0.0, 0.0))
+        }
+    }
+    if m.get_view("faces") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(f) = list.at_view(i) else { continue }
+            let .Some(ids) = f.get_view("v") else { continue }
+            let color: Option<Rgb> = if f.get_view("color") is .Some(c) { color_of(c) } else { .None }
+            mesh.faces.push(Face { v: read_indices(ids, mesh.points.len()), mat: text(f, "mat"), color })
+        }
+    }
+    mesh
+}
+
+/// Version 3: flat `pos`, materials as runs of [slot, count], colours keyed by face number.
+fn read_packed_mesh(m: std.json.Value, pos: std.json.Value) -> Mesh {
+    let mesh = Mesh { points: [], faces: [] }
+    for i in 0..(pos.len() / 3) {
+        let p = [0.0f64; 3]
+        for k in 0..3u64 {
+            if pos.at_view(3 * i + k) is .Some(x) { p[k] = x.as_f64() ?? 0.0 }
+        }
+        mesh.points.push(v3(p[0], p[1], p[2]))
+    }
+    let .Some(list) = m.get_view("faces") else { return mesh }
+    for i in 0..list.len() {
+        // Every face stays in the list, so the runs and colour keys keep counting right.
+        let ids: Vec<u64> = if list.at_view(i) is .Some(f) { read_indices(f, mesh.points.len()) } else { [] }
+        mesh.faces.push(Face { v: ids, mat: "", color: .None })
+    }
+    if m.get_view("faceMats") is .Some(runs) {
+        let at: u64 = 0
+        for r in 0..(runs.len() / 2) {
+            let slot: i64 = if runs.at_view(2 * r) is .Some(x) { x.as_i64() ?? -1 } else { -1 }
+            let count: u64 = if runs.at_view(2 * r + 1) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+            let mat = ""
+            if slot >= 0 {
+                if m.get_view("mats") is .Some(names) {
+                    if names.at_view(slot.to_u64()) is .Some(n) { mat = n.as_str() ?? "" }
+                }
+            }
+            let end = at + std.num.min(count, mesh.faces.len() - at)
+            while at < end {
+                mesh.faces[at].mat = mat.clone()
+                at += 1
+            }
+        }
+    }
+    if m.get_view("faceColors") is .Some(colors) {
+        if colors is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let at = std.num.parse_u64(keys.get(i)) ?? std.u64.MAX
+                if at < mesh.faces.len() { mesh.faces[at].color = color_of(values.get(i)) }
+            }
+        }
+    }
+    mesh
+}
+
+fn read_mesh(m: std.json.Value) -> Mesh {
+    if m.get_view("pos") is .Some(pos) { read_packed_mesh(m, pos) } else { read_loose_mesh(m) }
+}
+
+fn ink_of(face: Face, palette: [Paint]) -> Ink {
+    let ink = Ink { rgb: PLAIN }
+    for p in palette {
+        if p.name == face.mat { ink = p.ink; break }
+    }
+    if face.color is .Some(c) { ink.rgb = c }
+    ink
+}
+
+/// Splits each convex face into a fan of triangles.
+fn append_mesh(mut out: Vec<Tri>, mesh: Mesh, palette: [Paint]) -> u64 {
+    let drawn: u64 = 0
+    for face in mesh.faces {
+        if face.v.len() < 3 { continue }
+        let ink = ink_of(face, palette)
+        // Newell's sum: the right normal even when the first corner is a straight one.
+        let sum = v3(0.0, 0.0, 0.0)
+        let a = mesh.points[face.v[0]]
+        for k in 2..face.v.len() {
+            sum = add(sum, cross(sub(mesh.points[face.v[k - 1]], a), sub(mesh.points[face.v[k]], a)))
+        }
+        let n = unit(sum)
+        for k in 2..face.v.len() {
+            out.push(Tri { a, b: mesh.points[face.v[k - 1]], c: mesh.points[face.v[k]], n, ink })
+        }
+        drawn += 1
+    }
+    drawn
+}
+
+/// Places a copy of a prototype: size, then tilt about x, then turn about y, then move.
+/// `scale` is a number, or a number per material with "*" for the rest.
+fn place(proto: Mesh, o: std.json.Value) -> Mesh {
+    let mesh = proto.clone()
+    let at = if o.get_view("at") is .Some(p) { vec3_of(p) ?? v3(0.0, 0.0, 0.0) } else { v3(0.0, 0.0, 0.0) }
+    let tilt = 0.0
+    let turn = 0.0
+    if o.get_view("rot") is .Some(r) {
+        if r.at_view(0) is .Some(x) { tilt = x.as_f64() ?? 0.0 }
+        if r.at_view(1) is .Some(x) { turn = x.as_f64() ?? 0.0 }
+    }
+    let size: Vec<f64> = Vec.filled(mesh.points.len(), num(o, "scale", 1.0))
+    if o.get_view("scale") is .Some(s) {
+        if s.is_object() {
+            let rest = num(s, "*", 1.0)
+            let seen: Vec<bool> = Vec.filled(mesh.points.len(), false)
+            for f in mesh.faces {
+                for i in f.v {
+                    if seen[i] { continue }
+                    seen[i] = true
+                    size[i] = num(s, f.mat, rest)
+                }
+            }
+        }
+    }
+    let (sa, ca) = (std.f64.sin(tilt), std.f64.cos(tilt))
+    let (sb, cb) = (std.f64.sin(turn), std.f64.cos(turn))
+    for i in 0..mesh.points.len() {
+        let p = scale(mesh.points[i], size[i])
+        let q = v3(p.x, p.y * ca - p.z * sa, p.y * sa + p.z * ca)
+        mesh.points[i] = add(v3(q.x * cb + q.z * sb, q.y, q.z * cb - q.x * sb), at)
+    }
+    let tint: Option<Rgb> = if o.get_view("color") is .Some(c) { color_of(c) } else { .None }
+    for f in mut mesh.faces {
+        if o.get_view("mats") is .Some(swap) {
+            if swap.get_view(f.mat) is .Some(to) { f.mat = to.as_str() ?? "" }
+        }
+        if tint is .Some(c) { f.color = .Some(c) }
+    }
+    mesh
+}
+
+fn read_prototypes(root: std.json.Value) -> Map<str, Mesh> {
+    let out = Map.new<str, Mesh>()
+    let .Some(all) = root.get_view("prototypes") else { return out }
+    if all is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(lods) = values.get(i).get_view("lods") else { continue }
+            let .Some(m) = lods.at_view(0) else { continue }
+            out.insert(keys.get(i).clone(), read_mesh(m))
+        }
+    }
+    out
+}
+
+fn read_saved_view(root: std.json.Value) -> Option<SavedView> {
+    let .Some(view_) = root.get_view("view") else { return .None }
+    let .Some(cam) = view_.get_view("cam") else { return .None }
+    let .Some(c) = cam.get_view("center") else { return .None }
+    let .Some(center) = vec3_of(c) else { return .None }
+    // Like 3Draft: without a distance, the saved radius says how far away the eye is.
+    let near = num(cam, "dist", 0.0)
+    let dist = if near > 0.0 { near } else { framing(num(cam, "radius", 0.0)) }
+    if !(dist > 0.0) { return .None }
+    .Some(SavedView { center, dist, yaw: num(cam, "yaw", 0.0), pitch: num(cam, "pitch", 0.0) })
+}
+
+/// Reads a `3draft-scene` of version 1, 2 or 3.
+pub fn read_scene(source: str) -> Model fails { BadScene } {
+    let root = try { std.json.Value.parse(source)? } catch {
+        e => { fail BadScene.NotJson { at: e.offset() } }
+    }
+    let format = text(root, "format")
+    if format != "3draft-scene" { fail BadScene.NotScene { format } }
+    let palette = read_palette(root)
+    let protos = read_prototypes(root)
+    let tris: Vec<Tri> = []
+    let faces: u64 = 0
+    let count: u64 = 0
+    if root.get_view("objects") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(o) = list.at_view(i) else { continue }
+            let drawn: u64 = if o.get_view("mesh") is .Some(m) {
+                append_mesh(mut tris, read_mesh(m), palette)
+            } else if protos.get_view(text(o, "proto")) is .Some(p) {
+                append_mesh(mut tris, place(p, o), palette)
+            } else { 0 }
+            faces += drawn
+            if drawn > 0 { count += 1 }
+        }
+    }
+    if tris.is_empty() { fail BadScene.Empty }
+    let lo = tris[0].a
+    let hi = lo
+    for t in tris {
+        for p in [t.a, t.b, t.c] {
+            lo = v3(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y), std.f64.min(lo.z, p.z))
+            hi = v3(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y), std.f64.max(hi.z, p.z))
+        }
+    }
+    let center = scale(add(lo, hi), 0.5)
+    let half = sub(hi, center)
+    let background = BACKDROP
+    if root.get_view("view") is .Some(w) { background = parse_color(text(w, "background")) ?? BACKDROP }
+    Model {
+        name: text(root, "name")
+        tris: move tris
+        faces
+        objects: count
+        center
+        radius: std.f64.max(std.f64.sqrt(dot(half, half)), 1e-6)
+        background
+        saved: read_saved_view(root)
+    }
+}

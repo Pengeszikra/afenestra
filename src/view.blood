@@ -1,0 +1,101 @@
+namespace afna
+
+/// The strip on top of each tile once there are several. It is red over the one with the keyboard.
+const MARK_PT: f32 = 2.0
+const BLOOD: ui.Color = ui.Color.srgb(204u8, 0u8, 0u8, 1.0)
+const LINE: ui.Color = ui.Color.srgb(44u8, 48u8, 57u8, 1.0)
+const QUIET: ui.Color = ui.Color.srgb(150u8, 157u8, 168u8, 1.0)
+/// Under a message, which may lie over a picture of any colour.
+const PLATE: ui.Color = ui.Color.srgb(20u8, 21u8, 26u8, 1.0)
+const INK: ui.Color = ui.Color.srgb(214u8, 218u8, 225u8, 1.0)
+const FIELD: ui.Color = ui.Color.srgb(32u8, 34u8, 41u8, 1.0)
+const ALARM: ui.Color = ui.Color.srgb(255u8, 122u8, 122u8, 1.0)
+
+/// What a tile shows: its terminal, the editor or a program, or the built-in viewer.
+@derive(Copy, Eq, Show)
+pub enum Front { Terminal, Ray, Viewer }
+
+/// The visible side of one tile.
+pub struct Face3 {
+    pane: ui.terminal.PaneState
+    front: Front = .Terminal
+    /// The tile, and the part below its strip. A tile behind a zoomed one keeps the size it had.
+    area: Area
+    body: Area
+    hidden: bool = false
+    image: ui.ImageId
+    /// Where the picture is in the body, in points.
+    image_x: f32 = 0.0
+    image_y: f32 = 0.0
+    image_w: f32 = 0.0
+    image_h: f32 = 0.0
+    caption: str = ""
+    problem: str = ""
+    addr: Address
+}
+
+/// The part of a tile below its strip.
+pub fn inner(a: Area, marked: bool, bar: bool = false) -> Area {
+    let top: f32 = (if marked { MARK_PT } else { 0.0 }) + (if bar { BAR_PT } else { 0.0 })
+    Area { x: a.x, y: a.y + top, w: a.w, h: std.f32.max(a.h - top, 0.0) }
+}
+
+fn sized(a: Area) -> ui.Box { ui.Box { w: .Fixed { pt: a.w }, h: .Fixed { pt: a.h } } }
+
+/// Moves what is drawn inside to a place in the window.
+fn moved(a: Area) -> ui.Box { ui.Box { pad: ui.Insets { left: a.x, top: a.y, right: 0.0, bottom: 0.0 } } }
+
+fn draw_tile(f: Face3, focus: bool, mut v: ui.View<u8>) {
+    let body = sized(f.body)
+    v.col("tile", sized(f.area)) { mut v =>
+        if f.body.y > f.area.y + (if f.addr.on { BAR_PT } else { 0.0 }) {
+            let st = v.style(ui.Style { bg: .Some(if focus { BLOOD } else { LINE }) })
+            v.rect("mark", ui.Box { h: .Fixed { pt: MARK_PT }, style: st })
+            v.decorative()
+        }
+        if f.addr.on { draw_address(f, focus, mut v) }
+        v.stack("body", body) { mut v =>
+            if f.front == .Terminal {
+                v.col("grid", sized(f.body)) { mut v => ui.terminal.view_pane(f.pane, mut v) }
+            } else if !f.image.is_none() {
+                v.col("place", moved(Area { x: f.image_x, y: f.image_y, w: 0.0, h: 0.0 })) { mut v =>
+                    v.image("image", ui.Size { w: f.image_w, h: f.image_h }, f.image)
+                }
+            }
+            let bad = !f.problem.is_empty()
+            if bad || !f.caption.is_empty() {
+                let st = v.style(ui.Style {
+                    color: .Some(if bad { ALARM } else { QUIET })
+                    font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                })
+                v.col("caption", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+                    let plate = v.style(ui.Style { bg: .Some(PLATE) })
+                    v.row("plate", ui.Box { pad: ui.Insets.xy(8.0, 6.0), style: plate }) { mut v =>
+                        v.text("words", if bad { f.problem } else { f.caption }, st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw(b: Board, mut v: ui.View<u8>) {
+    v.stack("window", sized(Area { x: 0.0, y: 0.0, w: b.w, h: b.h })) { mut v =>
+        if b.top > 0.0 {
+            let st = v.style(ui.Style { color: .Some(QUIET), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+            v.row("title", ui.Box { w: .Fixed { pt: b.w }, h: .Fixed { pt: b.top }, align: .Center, justify: .Center }) { mut v =>
+                v.text("name", b.title, st)
+            }
+        }
+        for t in b.tiles {
+            if t.f.hidden { continue }
+            v.col("at-${t.id}", moved(t.f.area)) { mut v => draw_tile(t.f, t.id == b.focus, mut v) }
+        }
+        if !b.zoom {
+            let line = v.style(ui.Style { bg: .Some(LINE) })
+            for bar in b.plan.bars {
+                v.col("bar-${bar.knot}", moved(bar.area)) { mut v => v.rect("line", ui.Box { style: line, ..sized(bar.area) }) }
+            }
+        }
+    }
+}

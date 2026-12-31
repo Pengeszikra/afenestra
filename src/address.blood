@@ -1,0 +1,188 @@
+/// The strip above a web page: back, forward, reload and the address, which can be typed over.
+namespace afna
+
+const BAR_PT: f32 = 30.0
+const BUTTON_PT: f32 = 30.0
+const FIELD_X: f32 = 98.0
+const FIELD_END: f32 = 10.0
+/// Where words that are no address go.
+const SEARCH: str = "https://duckduckgo.com/html/?q="
+
+pub struct Address {
+    /// The tile shows a page, so the strip is there.
+    on: bool = false
+    url: str = ""
+    title: str = ""
+    loading: bool = false
+    back: bool = false
+    forward: bool = false
+    /// The strip has the keyboard. `caret` counts characters.
+    typing: bool = false
+    text: Vec<u32> = []
+    caret: u64 = 0
+    /// Everything is selected, so the next character replaces it.
+    all: bool = false
+    /// How many messages of the page were shown.
+    said: u64 = 0
+}
+
+/// What a click in the strip means.
+@derive(Copy, Eq, Show)
+pub enum Knob { Back, Forward, Reload, Field }
+
+pub fn knob_at(x: f32) -> Knob {
+    if x < BUTTON_PT { .Back } else if x < BUTTON_PT * 2.0 { .Forward } else if x < BUTTON_PT * 3.0 { .Reload } else { .Field }
+}
+
+fn letters(words: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in words.chars() { let u: u32 = c; out.push(u) }
+    out
+}
+
+fn words_of(chars: Vec<u32>, from: u64, to: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in from..std.num.min(to, chars.len()) { b.push_scalar(chars[i]) }
+    b.to_str() ?? ""
+}
+
+/// Puts the keyboard into the strip, with the whole address selected.
+pub fn Address.edit(mut a: Address) {
+    a.text = letters(if a.url == "about:blank" { "" } else { a.url })
+    a.caret = a.text.len()
+    a.all = !a.text.is_empty()
+    a.typing = true
+}
+
+pub fn Address.typed(a: Address) -> str { words_of(a.text, 0, a.text.len()) }
+
+/// Types or pastes at the caret. Line breaks and other signs that cannot be seen are left out.
+pub fn Address.put(mut a: Address, words: str) {
+    if a.all { a.text.clear(); a.caret = 0; a.all = false }
+    let new: Vec<u32> = []
+    for i in 0..a.caret { new.push(a.text[i]) }
+    for c in words.chars() { let u: u32 = c; if u >= 32u32 && u != 127u32 { new.push(u) } }
+    let caret = new.len()
+    for i in a.caret..a.text.len() { new.push(a.text[i]) }
+    a.text = move new
+    a.caret = caret
+}
+
+fn Address.cut(mut a: Address, at: u64) {
+    if at >= a.text.len() { return }
+    let _ = try a.text.remove(at)
+}
+
+/// A key without a character. Returns the words when Enter ends the typing.
+pub fn Address.key(mut a: Address, code: i32, mods: u32) -> Option<str> {
+    let far = (mods & 1u32) != 0u32
+    let n = a.text.len()
+    match code {
+        ui.engine.HOST_KEY_ENTER => { a.typing = false; return .Some(a.typed()) }
+        ui.engine.HOST_KEY_ESCAPE => a.typing = false
+        ui.engine.HOST_KEY_BACKSPACE | 8 => {
+            if a.all { a.put("") } else if far { a.text = letters(words_of(a.text, a.caret, n)); a.caret = 0 }
+            else if a.caret > 0 { a.caret -= 1; a.cut(a.caret) }
+        }
+        ui.engine.HOST_KEY_DELETE => { if a.all { a.put("") } else { a.cut(a.caret) } }
+        ui.engine.HOST_KEY_LEFT => { a.caret = if a.all || far || a.caret == 0 { 0 } else { a.caret - 1 }; a.all = false }
+        ui.engine.HOST_KEY_RIGHT => { a.caret = if a.all || far { n } else { std.num.min(a.caret + 1, n) }; a.all = false }
+        ui.engine.HOST_KEY_HOME | ui.engine.HOST_KEY_UP => { a.caret = 0; a.all = false }
+        ui.engine.HOST_KEY_END | ui.engine.HOST_KEY_DOWN => { a.caret = n; a.all = false }
+        97 | 65 => { if far { a.all = n > 0; a.caret = n } }
+        _ => {}
+    }
+    .None
+}
+
+/// What the page says about itself, as web.blood writes it. Returns a new message, if there is one.
+pub fn Address.hear(mut a: Address, note: str) -> Option<str> {
+    let l: Vec<str> = []
+    for x in note.split("\n") { l.push(x.clone()) }
+    if l.len() != 5 { return .None }
+    a.url = l[0].clone()
+    a.title = l[1].clone()
+    a.loading = l[2].contains("l")
+    a.back = l[2].contains("b")
+    a.forward = l[2].contains("f")
+    let count = std.num.parse_u64(l[3]) ?? 0
+    if count == a.said { return .None }
+    a.said = count
+    .Some(l[4].clone())
+}
+
+fn hex_byte(b: u8) -> str {
+    let d = "0123456789ABCDEF"
+    let (h, l) = ((b >> 4u8).to_u64(), (b & 15u8).to_u64())
+    "%${d[h..h + 1]}${d[l..l + 1]}"
+}
+
+/// Bytes a URL cannot hold as they are become %XX. `path` lets the signs of a path through.
+pub fn escaped(words: str, path: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(words) {
+        let plain = b >= 97u8 && b <= 122u8 || b >= 65u8 && b <= 90u8 || b >= 48u8 && b <= 57u8 || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if plain || path && b == 47u8 { out.push_byte(b) } else { out.push_str(hex_byte(b)) }
+    }
+    out.to_str() ?? ""
+}
+
+/// The address someone means: a URL, a host name, or words to search for.
+pub fn address_of(typed: str) -> Option<str> {
+    let t = typed.trim().clone()
+    if t.is_empty() { return .None }
+    if t == "about:blank" { return .Some(t) }
+    let spaced = t.contains(" ")
+    for known in ["https://", "http://", "file:///"] { if t.starts_with(known) && !spaced && t.len > known.len { return .Some(t) } }
+    let host = ""
+    for part in t.split("/") { host = part.clone(); break }
+    let name = ""
+    for part in host.split(":") { name = part.clone(); break }
+    let near = name == "localhost" || name.ends_with(".localhost") || name.starts_with("127.")
+    if !spaced && (near || name.contains(".") && !name.starts_with(".") && !name.ends_with(".")) {
+        return .Some(if near { "http://$t" } else { "https://$t" })
+    }
+    .Some("$SEARCH${escaped(t, false)}")
+}
+
+fn draw_address(f: Face3, focus: bool, mut v: ui.View<u8>) {
+    let a: view Address = f.addr
+    let w = std.f32.max(f.body.w - FIELD_X - FIELD_END, 40.0)
+    let face = ui.Font.sized(FONT_PT, ui.FACE_MONO)
+    let back = v.style(ui.Style { bg: .Some(PLATE) })
+    v.row("address", ui.Box { w: .Fixed { pt: f.body.w }, h: .Fixed { pt: BAR_PT }, align: .Center, style: back }) { mut v =>
+        let signs = [("back", "←", a.back), ("forward", "→", a.forward), ("reload", if a.loading { "×" } else { "↻" }, true)]
+        for (key, sign, can) in signs {
+            let st = v.style(ui.Style { color: .Some(if can { INK } else { LINE }), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+            v.row(key, ui.Box { w: .Fixed { pt: BUTTON_PT }, h: .Fixed { pt: BAR_PT }, align: .Center, justify: .Center }) { mut v =>
+                v.text("sign", sign, st)
+            }
+        }
+        let ring = v.style(ui.Style {
+            bg: .Some(FIELD), radius: 5.0, clip_children: true
+            border_w: 1.0, border: .Some(if a.typing && focus { BLOOD } else { LINE })
+        })
+        let ink = v.style(ui.Style { color: .Some(INK), font: face })
+        v.spacer("gap", .Fixed { pt: FIELD_X - BUTTON_PT * 3.0 }, .Fixed { pt: 1.0 })
+        v.row("field", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 }, align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: ring }) { mut v =>
+            let room = std.f32.max((w - 18.0) / std.f32.max(f.pane.metrics.cell_w, 4.0), 1.0).to_u64()
+            if !a.typing {
+                let shown = letters(if a.url == "about:blank" { "" } else { a.url })
+                let more = if shown.len() > room { "${words_of(shown, 0, std.num.max(room, 2) - 1)}…" } else { words_of(shown, 0, room) }
+                v.text("url", more, ink)
+                return
+            }
+            // The part around the caret, when the whole is too long.
+            let from = if a.caret > room { a.caret - room } else { 0 }
+            if a.all {
+                let mark = v.style(ui.Style { bg: .Some(BLOOD) })
+                v.row("all", ui.Box { w: .Hug, style: mark }) { mut v => v.text("url", words_of(a.text, from, from + room), ink) }
+                return
+            }
+            if a.caret > from { v.text("before", words_of(a.text, from, a.caret), ink) }
+            let bar = v.style(ui.Style { bg: .Some(BLOOD) })
+            v.rect("caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 16.0 }, style: bar })
+            if a.caret < a.text.len() { v.text("after", words_of(a.text, a.caret, from + room), ink) }
+        }
+    }
+}

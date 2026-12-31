@@ -1,0 +1,6 @@
+/node_modules/
+/build/
+/3draft-nexus-*.tgz
+.DS_Store
+/target/
+/afna-*.tgz

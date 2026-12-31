@@ -1,0 +1,412 @@
+namespace afna
+
+const CUBE_V3: str = r##"{"format":"3draft-scene","version":3,"name":"cube","palette":[{"name":"paint","color":"#204060"},{"name":"glass","color":"#ffffff","alpha":0.5}],"objects":[{"name":"a","mesh":{"pos":[-1,-1,-1,1,-1,-1,1,1,-1,-1,1,-1,-1,-1,1,1,-1,1,1,1,1,-1,1,1],"faces":[[4,5,6,7],[1,0,3,2],[1,2,6,5],[0,4,7,3],[3,7,6,2],[0,1,5,4]],"mats":["paint","glass"],"faceMats":[0,3,1,1,-1,2],"faceColors":{"4":"#cc0000","5":"#0f0"}}}]}"##
+
+const WALLS: str = r##"{"format":"3draft-scene","version":1,"name":"walls","view":{"background":"#000000"},"palette":[],"objects":[{"name":"far","mesh":{"positions":[[-5,-5,-1],[5,-5,-1],[5,5,-1],[-5,5,-1]],"faces":[{"v":[0,1,2,3],"color":"#0000ff"}]}},{"name":"near","mesh":{"positions":[[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]],"faces":[{"v":[0,1,2,3],"color":"#ff0000"}]}},{"name":"farther","mesh":{"positions":[[-5,-5,-2],[5,-5,-2],[5,5,-2],[-5,5,-2]],"faces":[{"v":[0,1,2,3],"color":"#00ff00"}]}}]}"##
+
+fn close(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1e-9 }
+
+test "colors" {
+    assert parse_color("#CC0000") == .Some(Rgb { r: 204u8, g: 0u8, b: 0u8 })
+    assert parse_color("#0f8") == .Some(Rgb { r: 0u8, g: 255u8, b: 136u8 })
+    assert parse_color("red") is .None
+    assert parse_color("#12345g") is .None
+    assert parse_color("") is .None
+}
+
+test "a packed scene keeps its material runs and face colours" {
+    let m = read_scene(CUBE_V3)?
+    assert m.name == "cube"
+    assert m.faces == 6
+    assert m.objects == 1
+    assert m.tris.len() == 12
+    assert m.tris[0].ink.rgb == Rgb { r: 32u8, g: 64u8, b: 96u8 }
+    assert close(m.tris[6].ink.alpha, 0.5)
+    assert m.tris[8].ink.rgb == Rgb { r: 204u8, g: 0u8, b: 0u8 }
+    assert m.tris[10].ink.rgb == Rgb { r: 0u8, g: 255u8, b: 0u8 }
+    // Front face looks along +z, and the box is centred.
+    assert close(m.tris[0].n.z, 1.0)
+    assert m.center == v3(0.0, 0.0, 0.0)
+    assert close(m.radius, std.f64.sqrt(3.0))
+}
+
+test "prototypes are scaled, turned, moved and recoloured" {
+    let m = read_scene(r##"{"format":"3draft-scene","version":3,"palette":[{"name":"b","color":"#010203"}],"prototypes":{"p":{"lods":[{"pos":[0,0,0,1,0,0,0,1,0],"faces":[[0,1,2]],"mats":["a"],"faceMats":[0,1]}]}},"objects":[{"name":"o","proto":"p","at":[10,0,0],"scale":{"a":2,"*":9},"rot":[0,1.5707963267948966],"mats":{"a":"b"}}]}"##)?
+    assert m.tris.len() == 1
+    let t = m.tris[0]
+    assert close(t.a.x, 10.0)
+    // +x turns to -z about y.
+    assert close(t.b.x, 10.0) && close(t.b.z, -2.0)
+    assert close(t.c.y, 2.0)
+    assert t.ink.rgb == Rgb { r: 1u8, g: 2u8, b: 3u8 }
+}
+
+fn refusal(source: str) -> str {
+    try { let _ = read_scene(source)?; "" } catch { e => e.message() }
+}
+
+test "files that are not scenes are refused with a reason" {
+    assert refusal("{").starts_with("not valid JSON")
+    assert refusal(r#"{"format":"3draft-game"}"#) == "a 3draft-game file, not a 3draft-scene"
+    assert refusal("[]") == "not a 3draft-scene file"
+    assert refusal(r#"{"format":"3draft-scene","objects":[]}"#) == "no faces to draw"
+}
+
+test "broken indices and runs do not trap" {
+    let m = read_scene(r##"{"format":"3draft-scene","version":3,"objects":[{"mesh":{"pos":[0,0,0,1,0,0,0,1,0],"faces":[[0,1,2],[0,1,99],[-1,1,2]],"mats":[],"faceMats":[7,900,-1],"faceColors":{"x":"#fff","50":"#fff","0":null}}}]}"##)?
+    assert m.faces == 1
+}
+
+test "the nearest face wins whatever the drawing order" {
+    let m = read_scene(WALLS)?
+    let front = Orbit { yaw: 0.0, pitch: 0.0, ..Orbit.fit(m) }
+    let c = Canvas.new()
+    render(m, front, 200, 100, mut c)
+    let mid = c.pixel(100, 50)
+    assert mid.r > 100u8 && mid.g == 0u8 && mid.b == 0u8
+    // Beside the small red wall the blue one covers the green one.
+    let side = c.pixel(120, 50)
+    assert side.b > 100u8 && side.g == 0u8
+    assert c.pixel(0, 0) == Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    // From behind, the green one is in front.
+    render(m, Orbit { yaw: std.f64.PI, ..front }, 200, 100, mut c)
+    assert c.pixel(100, 50).g > 50u8 && c.pixel(100, 50).r == 0u8
+}
+
+test "see-through faces blend over solid ones" {
+    let m = read_scene(CUBE_V3)?
+    let c = Canvas.new()
+    // The glass is the -x side.
+    render(m, Orbit { yaw: std.f64.HALF_PI, pitch: 0.0, ..Orbit.fit(m) }, 64, 64, mut c)
+    let p = c.pixel(32, 32)
+    assert p.r > 100u8 && p.b > p.r
+}
+
+test "drawing is repeatable, and safe from inside the model" {
+    let m = read_scene(CUBE_V3)?
+    let (a, b) = (Canvas.new(), Canvas.new())
+    let o = Orbit.fit(m)
+    render(m, o, 80, 60, mut a)
+    render(m, o, 80, 60, mut b)
+    assert a.rgba == b.rgba
+    for step in 0..40u64 {
+        let inside = Orbit { dist: 0.05 * step.to_f64() + 0.01, yaw: step.to_f64(), ..o }
+        render(m, inside, 40, 30, mut a)
+    }
+    render(m, o, 0, 0, mut a)
+}
+
+test "halving averages blocks" {
+    let c = Canvas { w: 2, h: 2, rgba: [0, 0, 0, 255, 100, 0, 0, 255, 100, 40, 0, 255, 200, 0, 0, 255], depth: [] }
+    let out: Vec<u8> = []
+    halve(c, mut out)
+    assert out == [100u8, 10u8, 0u8, 255u8]
+}
+
+test "the camera orbits, zooms and slides" {
+    let m = read_scene(CUBE_V3)?
+    let o = Orbit.fit(m)
+    let l = Orbit { yaw: 0.0, pitch: 0.0, ..o }.lens()
+    assert close(l.eye.z, o.dist) && close(l.right.x, 1.0) && close(l.up.y, 1.0)
+    assert o.turned(0.0, 99.0).pitch < 1.5707
+    assert o.zoomed(0.5).dist < o.dist
+    assert o.zoomed(0.0).dist > 0.0
+    let slid = Orbit { yaw: 0.0, pitch: 0.0, ..o }.slid(10.0, 0.0, 100.0)
+    assert slid.center.x < 0.0 && close(slid.center.y, 0.0)
+}
+
+fn seen_from(dist: f64) -> SavedView {
+    SavedView { center: v3(1.0, 2.0, 3.0), dist, yaw: 0.5, pitch: 0.25 }
+}
+
+test "a saved view is used unless the model would be a speck" {
+    let m = read_scene(CUBE_V3)?
+    let r = m.radius
+    let near = Orbit.home(Model { saved: .Some(seen_from(r * 5.0)), ..m.clone() })
+    assert near.dist == r * 5.0 && near.center.y == 2.0 && near.yaw == 0.5
+    assert Orbit.home(Model { saved: .Some(seen_from(r * 100.0)), ..m.clone() }) == Orbit.fit(m)
+    // A camera with a radius and no distance, as many 3Draft files have.
+    let text = "{\"format\":\"3draft-scene\",\"version\":3,\"view\":{\"cam\":{\"center\":[0,0,0],\"radius\":2,\"yaw\":1}},\"objects\":[{\"mesh\":{\"pos\":[0,0,0,1,0,0,0,1,0],\"faces\":[[0,1,2]]}}]}"
+    let .Some(v) = read_scene(text)?.saved else { assert false; return }
+    assert close(v.dist, framing(2.0)) && v.yaw == 1.0
+}
+
+fn whole() -> Area { Area { x: 0.0, y: 32.0, w: 1001.0, h: 601.0 } }
+fn ids(p: Plan) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for q in p.places { out.push(q.id) }
+    out
+}
+
+test "one tile fills the window, and splits share it" {
+    let t = Tree.one(0)
+    assert t.plan(whole()).places == [Place { id: 0, area: whole() }] && t.plan(whole()).bars.is_empty()
+    t.split(0, .Right, 1)
+    t.split(1, .Down, 2)
+    let p = t.plan(whole())
+    assert ids(p) == [0, 1, 2]
+    assert p.places[0].area == Area { w: 500.0, ..whole() }
+    assert p.places[1].area == Area { x: 501.0, y: 32.0, w: 500.0, h: 300.0 }
+    assert p.places[2].area == Area { x: 501.0, y: 333.0, w: 500.0, h: 300.0 }
+    assert p.tile_at(700.0, 400.0) == .Some(2) && p.tile_at(10.0, 10.0) is .None
+    // Splitting a tile that is not there changes nothing.
+    t.split(9, .Down, 10)
+    assert ids(t.plan(whole())) == [0, 1, 2]
+}
+
+test "a closed tile leaves its room to its neighbour" {
+    let t = Tree.one(0)
+    t.split(0, .Right, 1)
+    t.split(1, .Down, 2)
+    t.split(2, .Right, 3)
+    assert t.close(0) == .Some(1)
+    let p = t.plan(whole())
+    assert ids(p) == [1, 2, 3] && p.places[0].area == Area { h: 300.0, ..whole() }
+    assert t.close(3) == .Some(2) && t.close(1) == .Some(2)
+    assert t.plan(whole()).places == [Place { id: 2, area: whole() }]
+    // The last one stays, and the free places in the list are used again.
+    assert t.close(2) is .None && t.close(7) is .None
+    let size = t.knots.len()
+    for i in 10..30u64 { t.split(2, .Down, i); assert t.close(i) == .Some(2) }
+    assert t.knots.len() == size
+}
+
+test "dividers follow the pointer and keep a minimum" {
+    let t = Tree.one(0)
+    t.split(0, .Right, 1)
+    t.split(1, .Down, 2)
+    let p = t.plan(whole())
+    let .Some(side) = p.bar_at(502.0, 100.0) else { assert false; return }
+    t.drag(side, 300.0, 5.0)
+    assert t.plan(whole()).places[0].area.w == 300.0
+    t.drag(side, -50.0, 5.0)
+    assert t.plan(whole()).places[0].area.w == MIN_TILE_PT
+    t.drag(side, 5000.0, 5.0)
+    assert t.plan(whole()).places[1].area.w == MIN_TILE_PT
+    let .Some(flat) = t.plan(whole()).bar_at(960.0, 333.0) else { assert false; return }
+    t.drag(flat, 960.0, 132.0)
+    assert t.plan(whole()).places[1].area.h == 100.0
+    // The divider between the right tiles is not on the left, nor in the title bar.
+    assert t.plan(whole()).bar_at(100.0, 132.0) is .None && p.bar_at(500.0, 10.0) is .None
+    // A room too small for both minimums is shared, and nothing goes negative.
+    for w in [0.0f32, 1.0, 50.0] {
+        for q in t.plan(Area { x: 0.0, y: 0.0, w, h: w }).places { assert q.area.w >= 0.0 && q.area.h >= 0.0 }
+    }
+}
+
+test "the keyboard goes to the tile beside, or the next one" {
+    let t = Tree.one(0)
+    t.split(0, .Right, 1)
+    t.split(1, .Down, 2)
+    let p = t.plan(whole())
+    assert p.beside(0, .Right) == .Some(1) && p.beside(2, .Left) == .Some(0)
+    assert p.beside(2, .Up) == .Some(1) && p.beside(1, .Down) == .Some(2)
+    assert p.beside(0, .Left) is .None && p.beside(0, .Down) is .None
+    assert p.after(2, false) == 0 && p.after(0, true) == 2 && p.after(0, false) == 1
+}
+
+test "shortcuts are Ghostty's on a Mac" {
+    assert act_of(100, 1u32, true) == .Some(.Split { axis: .Right }) && act_of(100, 3u32, true) == .Some(.Split { axis: .Down })
+    assert act_of(68, 3u32, true) == .Some(.Split { axis: .Down }) && act_of(119, 1u32, true) == .Some(.Close)
+    assert act_of(ui.engine.HOST_KEY_LEFT, 5u32, true) == .Some(.Go { way: .Left })
+    assert act_of(ui.engine.HOST_KEY_ENTER, 3u32, true) == .Some(.Zoom) && act_of(50, 1u32, true) == .Some(.Nth { n: 1 })
+    // Plain keys, Ctrl+D and copying belong to the tile.
+    assert act_of(100, 0u32, true) is .None && act_of(100, 8u32, true) is .None && act_of(99, 1u32, true) is .None
+    // Elsewhere Ctrl alone belongs to the shell.
+    assert act_of(100, 1u32, false) is .None && act_of(119, 1u32, false) is .None
+    assert act_of(79, 3u32, false) == .Some(.Split { axis: .Right }) && act_of(69, 3u32, false) == .Some(.Split { axis: .Down })
+}
+
+test "words reach the shell as they are" {
+    assert quoted("./game") == "'./game'" && quoted("it's $$HOME") == "'it'\\''s $$HOME'"
+}
+
+test "the welcome scene can be read" {
+    let m = read_scene(WELCOME)?
+    assert m.objects == 5
+}
+
+fn misuse(args: [str]) -> str {
+    try { let _ = parse_args(args)?; "" } catch { e => e.why }
+}
+
+test "arguments" {
+    let o = parse_args(["a.3draft", "--run", "ls", "--screenshot", "x.png"])?
+    assert o.scene == .Some("a.3draft") && o.run == "ls" && o.screenshot == .Some("x.png") && !o.send
+    assert parse_args(["open", "b.3draft"])?.send
+    assert misuse(["open"]) == "open needs a scene file"
+    assert misuse(["a", "b"]) == "only one scene can be open"
+    assert misuse(["--run"]) == "--run needs a value"
+    assert misuse(["--what"]) == "unknown option --what"
+}
+
+fn typed() -> Ray { Ray { pid: 1u32, w: 100, h: 80, ..Ray.none() } }
+fn said(mut r: Ray) -> str {
+    let out = r.out.to_str() ?? "?"
+    r.out.clear()
+    out
+}
+
+test "keys reach the editor as its own window tells them" {
+    assert scan_of(97) == 4 && scan_of(90) == 29 && scan_of(49) == 30 && scan_of(48) == 39
+    assert scan_of(91) == 47 && scan_of(ui.engine.HOST_KEY_UP) == 82 && scan_of(ui.engine.HOST_KEY_F12) == 69
+    assert sdl_mods(2u32) == 1u32 && sdl_mods(8u32) == 2u32 && sdl_mods(4u32) == 4u32 && sdl_mods(1u32) == 8u32
+    let r = typed()
+    r.press(87, 2u32)
+    assert said(mut r) == "[5,119,26,1,0]\n[7,87]\n"
+    r.lift(119)
+    assert said(mut r) == "[6,0,26,0,0]\n" && r.held.is_empty()
+    // Accents are text in UTF-8.
+    r.press(233, 0u32)
+    assert said(mut r) == "[5,233,50,0,0]\n[7,195,169]\n"
+    r.lift(233)
+    let _ = said(mut r)
+    // Cmd+Z is a command, and ends by itself.
+    r.press(122, 1u32)
+    assert said(mut r) == "[5,122,29,8,0]\n[6,0,29,0,0]\n" && r.held.is_empty()
+    // On other keyboards the end of a sign has another name; no sign may stay down.
+    r.press(63, 2u32)
+    r.lift(44)
+    assert r.held.is_empty()
+    r.press(119, 0u32)
+    r.shift(2u32)
+    let _ = said(mut r)
+    r.blur()
+    assert said(mut r) == "[6,0,26,1,0]\n[6,0,225,0,0]\n[8]\n"
+}
+
+test "the pointer is counted from the pane, with double clicks and the size once" {
+    let r = typed()
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }
+    r.point(ev, 160, 320, 1_000)
+    assert said(mut r) == "[2,10,20,0,1,1]\n"
+    r.point(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, ..ev }, 176, 320, 2_000)
+    assert said(mut r) == "[1,11,20,0,1]\n"
+    r.point(ui.engine.HostEvent { kind: ui.engine.EV_UP, ..ev }, 176, 320, 3_000)
+    r.point(ev, 176, 320, 4_000)
+    assert said(mut r) == "[3,11,20,0,1,1]\n[2,11,20,0,1,2]\n"
+    r.fit(60.4, 500.0)
+    r.fit(60.4, 500.0)
+    assert said(mut r) == "S 60 80\n"
+}
+
+test "the relay tells the pane's size and passes events on" {
+    let all = retell("[1180,720,2,[8]]", 590, 600, ["[5,97,4,0,0]"], false)?
+    assert all == "[590,600,2,[5,97,4,0,0]]\n"
+    assert retell("[1180,720,2]", 5, 6, [], true)? == "[5,6,2]\n"
+    // The mark of a finished picture goes on only if the editor asked for one.
+    assert retell("[9,9,1.5,[9],[11]]", 5, 6, [], true)? == "[5,6,1.5,[9],[11]]\n"
+    assert retell("[9,9,1.5,[9]]", 5, 6, [], false)? == "[5,6,1.5]\n"
+    let bad = try { retell("oops", 5, 6, [], false)? } catch { _ => "refused" }
+    assert bad == "refused"
+}
+
+test "the length of a frame counts its parts" {
+    let b = std.bytes.Bytes.new()
+    for x in [96u32, 2u32, 0xffffffffu32, 16u32, 20u32, 60u32, 0u32, 0u32] { b.push_u32_le(x) }
+    while b.len() < 132 { b.push_byte(0u8) }
+    b.push_u32_le(3u32)
+    assert rest_of(b.view_of()) == 3 * 36 + 16 + 20 + 60 && length_at(b.view_of(), 4) == 2
+}
+
+test "a frame is turned over and cut to the pane" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("2 2\n")
+    for x in [1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8] { b.push_byte(x) }
+    let out: Vec<u8> = []
+    assert crop(b.view_of(), 1, 2, mut out) && out == [3u8, 3u8, 3u8, 255u8, 1u8, 1u8, 1u8, 255u8]
+    assert !crop(b.view_of(), 3, 2, mut out)
+    b.truncate(10)
+    assert !crop(b.view_of(), 1, 1, mut out)
+    assert frame_size(std.bytes.of_str("2 x\n")) is .None && frame_size(std.bytes.of_str("99999 9\n")) is .None
+}
+
+test "a program introduces itself, and nothing else passes for one" {
+    let g = Guest { pid: 4321u32, dir: "/tmp/x.run-4321", name: "wyoming" }
+    assert Guest.read(g.note()) == .Some(g.clone())
+    assert Guest.read("/scenes/run.3draft") is .None
+    assert Guest.read("run\n1\n/tmp/x\ninit") is .None && Guest.read("run\n0\n/tmp/x\nall") is .None
+    assert Guest.read("run\n4321\ntmp\nname") is .None && Guest.read("") is .None
+}
+
+test "a program's frame is described in one line" {
+    let t = Shot.read("122 1 1178 1436 589 718      ")
+    assert t == .Some(Shot { count: 122, slot: 1, w: 1178, h: 1436, points_w: 589, points_h: 718 })
+    assert Shot.read("") is .None && Shot.read("0 0 1 1 1 1") is .None && Shot.read("5 0 0 9 9 9") is .None
+    assert Shot.read("5 0 99999 9 9 9") is .None && Shot.read("5 77 9 9 9 9") is .None
+}
+
+test "a program with a size of its own is shown whole, and the pointer meets it there" {
+    assert placed(400.0, 300.0, 800.0, 800.0) == (0.0, 100.0, 2.0)
+    assert placed(800.0, 200.0, 400.0, 200.0) == (0.0, 50.0, 0.5)
+    assert placed(589.0, 718.0, 589.5, 718.0) == (0.0, 0.0, 1.0) && placed(0.0, 0.0, 5.0, 5.0) == (0.0, 0.0, 1.0)
+    let r = Ray { name: "game", top: 100.0, zoom: 2.0, ..typed() }
+    r.point(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }, 800, 3200, 1)
+    assert said(mut r) == "[1,25,50,0,0]\n"
+    r.leave()
+    assert said(mut r) == "[12]\n"
+    // The editor has no use for that.
+    let e = typed()
+    e.leave()
+    assert said(mut e) == ""
+}
+
+test "an address is a URL, a host or words to search for" {
+    assert address_of("https://example.com/a?b=c") == .Some("https://example.com/a?b=c")
+    assert address_of(" example.com/x ") == .Some("https://example.com/x")
+    assert address_of("localhost:8080") == .Some("http://localhost:8080") && address_of("127.0.0.1:3000/a") == .Some("http://127.0.0.1:3000/a")
+    assert address_of("ló & pók") == .Some("https://duckduckgo.com/html/?q=l%C3%B3%20%26%20p%C3%B3k")
+    assert address_of("what is a.b") == .Some("https://duckduckgo.com/html/?q=what%20is%20a.b")
+    assert address_of("javascript:alert(1)") == .Some("https://duckduckgo.com/html/?q=javascript%3Aalert%281%29")
+    assert address_of("  ") is .None
+    assert escaped("/a b/ő.html", true) == "/a%20b/%C5%91.html"
+}
+
+test "the address bar can be typed over" {
+    let a = Address { on: true, url: "https://example.com/" }
+    a.edit()
+    assert a.typing && a.all && a.typed() == "https://example.com/"
+    a.put("pók")
+    assert a.typed() == "pók" && a.caret == 3
+    let _ = a.key(ui.engine.HOST_KEY_LEFT, 0u32)
+    let _ = a.key(ui.engine.HOST_KEY_BACKSPACE, 0u32)
+    a.put("\nő\t")
+    assert a.typed() == "pők" && a.caret == 2
+    let _ = a.key(97, 1u32)
+    let _ = a.key(ui.engine.HOST_KEY_RIGHT, 0u32)
+    assert a.typed() == "pők" && a.caret == 3 && !a.all
+    assert a.key(ui.engine.HOST_KEY_ENTER, 0u32) == .Some("pők") && !a.typing
+    assert knob_at(5.0) == .Back && knob_at(45.0) == .Forward && knob_at(80.0) == .Reload && knob_at(200.0) == .Field
+}
+
+test "a page tells the bar about itself" {
+    let a = Address { on: true }
+    assert a.hear("https://a.b/\nTitle\nlb\n0\n") is .None
+    assert a.url == "https://a.b/" && a.title == "Title" && a.loading && a.back && !a.forward
+    assert a.hear("https://a.b/\nTitle\nf\n1\nThe page says: hi") == .Some("The page says: hi")
+    assert a.hear("https://a.b/\nTitle\nf\n1\nThe page says: hi") is .None
+    assert a.hear("half a note") is .None && a.forward && !a.loading
+}
+
+test "keys and pictures as a browser knows them" {
+    assert web_key(97, 4) == ("a", "KeyA", 65u32) && web_key(48, 39) == ("0", "Digit0", 48u32) && web_key(57, 38) == ("9", "Digit9", 57u32)
+    assert web_key(13, 40) == ("Enter", "Enter", 13u32) && web_key(0, 58) == ("F1", "F1", 112u32)
+    // Shift, Ctrl, Alt, Cmd become 8, 2, 1, 4.
+    assert web_mods(1u32) == 8u32 && web_mods(2u32) == 2u32 && web_mods(4u32) == 1u32 && web_mods(8u32) == 4u32
+    let long = "abcd".repeat(40)
+    let words = std.bytes.of_str("{\"id\":7,\"result\":{\"data\":\"$long\"},\"sessionId\":\"X\"}")
+    assert picture_in(words) is .Some(got) && got.len == 160
+    assert picture_in(std.bytes.of_str("{\"id\":7,\"result\":{}}")) is .None
+}
+
+test "a web page asks for a tile like a program" {
+    let g = Guest { pid: 77, dir: "/tmp/x.run-77", name: "Blood Browser", web: true }
+    assert Guest.read(g.note()) == .Some(g.clone())
+    let r = Ray.guest(g, 1)
+    assert r.web && r.is_guest()
+    r.enter(64, 4u32)
+    r.paste("őa")
+    let said = r.out.to_str() ?? ""
+    assert said.contains("[7,64]") && said.contains("V 197,145,97")
+    assert want_of(108, 1u32) == .Some(.Address) && want_of(108, 0u32) is .None && want_of(91, 1u32) == .Some(.Back)
+}

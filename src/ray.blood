@@ -1,0 +1,380 @@
+namespace afna
+
+/// The Bloo3D-Ray editor in the scene pane.
+///
+/// Its editor (Node) sends every frame to a program that draws it in a window: `bloo3d-ray --paint`.
+/// Afenestra puts itself between the two (see relay.blood), with that window hidden. They meet in a folder
+/// of their own: Afenestra adds what the hand does to `events` and shows each `frame` it finds there.
+pub struct Ray {
+    /// The editor's process, or 0.
+    pid: u32 = 0
+    dir: str = ""
+    /// The hidden window. It keeps its size, so the pane is a corner of it.
+    w: u64 = 0
+    h: u64 = 0
+    /// The part of it the editor uses, in points.
+    page_w: u64 = 0
+    page_h: u64 = 0
+    /// The frame on the screen, once there is one.
+    seen: Option<Stamp> = .None
+    out: std.bytes.Bytes
+    /// Keys that are down, by scan code, and the modifiers.
+    held: Vec<i32> = []
+    mods: u32 = 0
+    buttons: u32 = 0
+    clicks: u32 = 0
+    click_ns: u64 = 0
+    click_x: i32 = 0
+    click_y: i32 = 0
+    /// Set for a program that `afna run` started (see guest.blood), which is no child of ours.
+    name: str = ""
+    /// It is a web page (see web.blood), which has an address bar.
+    web: bool = false
+    /// Whether the page was told that nobody sees it, and until when its selection is awaited.
+    unseen: bool = false
+    copying: u64 = 0
+    since: u64 = 0
+    count: u64 = 0
+    /// The size it draws at, and where that is in the pane.
+    guest_w: f32 = 0.0
+    guest_h: f32 = 0.0
+    left: f32 = 0.0
+    top: f32 = 0.0
+    zoom: f32 = 1.0
+}
+
+/// The folder in the environment of the relay, and the Afenestra it belongs to.
+const RAY_DIR: str = "AFNA_RAY_DIR"
+const RAY_HOME: str = "AFNA_RAY_HOME"
+const RAY_OWNER: str = "AFNA_RAY_OWNER"
+const FRAME: str = "frame"
+const EVENTS_FILE: str = "events"
+/// The editor would lose changes if it closed now.
+const UNSAVED: str = "unsaved"
+const ERRORS: str = "errors"
+const DOUBLE_NS: u64 = 400_000_000
+
+pub fn Ray.none() -> Ray { Ray { out: std.bytes.Bytes.new() } }
+pub fn Ray.on(r: Ray) -> bool { r.pid != 0u32 }
+pub fn Ray.shows(r: Ray) -> bool { r.pid != 0u32 && r.seen is .Some(_) }
+
+/// Where Bloo3D-Ray is: `BLOO3D_RAY`, or the checkout beside this one.
+fn ray_home() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let places: Vec<str> = []
+    if std.sys.Env.var("BLOO3D_RAY") is .Some(p) { places.push(p) } else {
+        let me = try { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } catch { _ => return .None }
+        // From build/afna up to the folder the checkouts are in.
+        let up = me
+        for _ in 0..3u64 { up = std.path.parent(up) ?? "/" }
+        places.push(std.path.join(up, "bloo3D-ray"))
+    }
+    for p in places {
+        let home = try { std.sys.Fs.resolve(p)? } catch { _ => continue }
+        if (std.sys.Fs.exists(std.path.join(home, "editor/native.mjs")) ?? false)
+            && (std.sys.Fs.exists(std.path.join(home, "bloo3d-ray")) ?? false) { return .Some(home) }
+    }
+    .None
+}
+
+/// Starts the editor with a hidden window of `w` by `h` points.
+fn Ray.start(home: str, scene: str, dir: str, w: u64, h: u64) -> Ray needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let me = std.sys.Process.self_path()?
+    std.sys.Fs.create_dir_mode(dir, 448u32)?
+    std.sys.Fs.write_atomic(std.path.join(dir, EVENTS_FILE), std.bytes.of_str(""))?
+    let ours = [
+        ("BLOO3D_BINARY", me), ("BLOO3D_HIDDEN", "1"), ("BLOO3D_SIZE", "${w}x${h}"),
+        // The hidden window needs no icon in the Dock and must not take the keyboard.
+        ("SDL_MAC_BACKGROUND_APP", "1"),
+        (RAY_DIR.clone(), dir.clone()), (RAY_HOME.clone(), home.clone()), (RAY_OWNER.clone(), "${std.sys.Process.pid()}"),
+    ]
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        let new = true
+        for (name, _) in ours { if name == k { new = false } }
+        if new { env.push("$k=$v") }
+    }
+    for (k, v) in ours { env.push("$k=$v") }
+    let cmd = std.sys.command("node")
+    cmd.args = [std.path.join(home, "editor/native.mjs")]
+    if !scene.is_empty() { cmd.args.push(scene.clone()) }
+    cmd.env = .Some(move env)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .File { path: std.path.join(dir, ERRORS) }
+        own_group: true, reset_sigpipe: true
+    })?
+    let pid = match move std.sys.IoChild.detach(move child) {
+        .Ok(n) => n,
+        .Err(e) => { let std.sys.IoDetachError { child: left, error } = move e; left.abort(); fail error }
+    }
+    Ray { pid, dir: dir.clone(), w, h, ..Ray.none() }
+}
+
+/// Notes one event, in the words of the editor's window.
+fn Ray.say(mut r: Ray, words: str) {
+    if r.pid == 0u32 { return }
+    r.out.push_str(words)
+    r.out.push_str("\n")
+}
+
+/// Hands over what was noted.
+fn Ray.flush(mut r: Ray) needs { std.sys.Fs } {
+    if r.out.len() == 0 { return }
+    let _ = try {
+        let fd = std.sys.Fs.open(std.path.join(r.dir, EVENTS_FILE), .Append)?
+        let wrote = try std.sys.Fs.write_all(fd, r.out.view_of())
+        std.sys.Fs.close(move fd)?
+        wrote?
+    }
+    r.out.clear()
+}
+
+/// Tells the editor how large the pane is, in points.
+pub fn Ray.fit(mut r: Ray, w: f32, h: f32) {
+    let pw = std.num.clamp(std.f32.max(w, 1.0).to_u64(), 1, std.num.max(r.w, 1))
+    let ph = std.num.clamp(std.f32.max(h, 1.0).to_u64(), 1, std.num.max(r.h, 1))
+    if (pw, ph) == (r.page_w, r.page_h) { return }
+    r.page_w = pw
+    r.page_h = ph
+    r.say("S $pw $ph")
+}
+
+/// Shift, Ctrl, Alt, Cmd in the editor's order.
+pub fn sdl_mods(mods: u32) -> u32 {
+    ((mods & 2u32) >> 1u32) | ((mods & 8u32) >> 2u32) | (mods & 4u32) | ((mods & 1u32) << 3u32)
+}
+
+/// The place of a key on a US keyboard, which the editor flies by.
+pub fn scan_of(code: i32) -> i32 {
+    if code >= 97 && code <= 122 { return code - 93 }
+    if code >= 65 && code <= 90 { return code - 61 }
+    if code >= 49 && code <= 57 { return code - 19 }
+    if code >= ui.engine.HOST_KEY_F1 && code <= ui.engine.HOST_KEY_F12 { return code - ui.engine.HOST_KEY_F1 + 58 }
+    match code {
+        48 | 41 => 39, 33 => 30, 64 => 31, 35 => 32, 36 => 33, 37 => 34, 94 => 35, 38 => 36, 42 => 37, 40 => 38,
+        45 | 95 => 45, 61 | 43 => 46, 91 | 123 => 47, 93 | 125 => 48, 92 | 124 => 49, 59 | 58 => 51,
+        39 | 34 => 52, 96 | 126 => 53, 44 | 60 => 54, 46 | 62 => 55, 47 | 63 => 56,
+        ui.engine.HOST_KEY_ENTER => 40, ui.engine.HOST_KEY_ESCAPE => 41, ui.engine.HOST_KEY_BACKSPACE | 8 => 42,
+        ui.engine.HOST_KEY_TAB => 43, ui.engine.HOST_KEY_SPACE => 44,
+        ui.engine.HOST_KEY_INSERT => 73, ui.engine.HOST_KEY_HOME => 74, ui.engine.HOST_KEY_PAGE_UP => 75,
+        ui.engine.HOST_KEY_DELETE => 76, ui.engine.HOST_KEY_END => 77, ui.engine.HOST_KEY_PAGE_DOWN => 78,
+        ui.engine.HOST_KEY_RIGHT => 79, ui.engine.HOST_KEY_LEFT => 80, ui.engine.HOST_KEY_DOWN => 81, ui.engine.HOST_KEY_UP => 82,
+        _ => 50,
+    }
+}
+
+fn Ray.release(mut r: Ray, scan: i32) {
+    r.say("[6,0,$scan,${sdl_mods(r.mods)},0]")
+}
+
+fn Ray.release_all(mut r: Ray) {
+    for scan in std.mem.replace(mut r.held, []) { r.release(scan) }
+}
+
+/// A key went down; `code` is its character, or the host's name for it.
+pub fn Ray.press(mut r: Ray, code: i32, mods: u32) {
+    let scan = scan_of(code)
+    let again = (mods & ui.engine.MOD_REPEAT) != 0u32
+    let rep: u32 = if again { 1 } else { 0 }
+    let m = sdl_mods(mods)
+    let sym = if code >= 65 && code <= 90 { code + 32 } else if code >= 63232 { 0 } else { code }
+    r.say("[5,$sym,$scan,$m,$rep]")
+    // Ctrl, Alt and Cmd make commands, not text.
+    if code >= 32 && code != 127 && code < 63232 && (mods & 13u32) == 0u32 {
+        let words = std.bytes.Bytes.new()
+        words.push_scalar(code.to_u32())
+        let line = "[7"
+        for b in words.view_of() { line = "$line,$b" }
+        r.say("$line]")
+    }
+    if (mods & 1u32) != 0u32 {
+        // macOS does not report the end of a key that was pressed with Cmd.
+        r.release(scan)
+    } else if !again && !r.held.contains(scan) { r.held.push(scan) }
+}
+
+/// A character that was typed. A page takes it even when Alt helped to make it, as in "@".
+pub fn Ray.enter(mut r: Ray, sign: i32, mods: u32) { r.press(sign, if r.web { mods & ~12u32 } else { mods }) }
+
+/// Pastes into a page, in pieces.
+pub fn Ray.paste(mut r: Ray, words: str) {
+    let line = ""
+    let n: u64 = 0
+    for c in words.chars() {
+        let b = std.bytes.Bytes.new()
+        let u: u32 = c
+        b.push_scalar(u)
+        for x in b.view_of() { line = if line.is_empty() { "$x" } else { "$line,$x" } }
+        n += 1
+        if n % 2048 == 0 { r.say("V $line"); line = "" }
+    }
+    if !line.is_empty() { r.say("V $line") }
+}
+
+pub fn Ray.lift(mut r: Ray, code: i32) {
+    let scan = scan_of(code)
+    let keep: Vec<i32> = []
+    let known = r.held.contains(scan)
+    for k in std.mem.replace(mut r.held, []) {
+        // The end of a sign names its plain key, which may differ from the sign: then all signs end.
+        let sign = k < 4 || k > 39 && k < 57
+        if k == scan || (!known && sign) { r.release(k) } else { keep.push(k) }
+    }
+    r.held = move keep
+}
+
+pub fn Ray.shift(mut r: Ray, mods: u32) {
+    let now = mods & 15u32
+    let was = r.mods
+    r.mods = now
+    for (bit, scan) in [(2u32, 225u32), (8u32, 224u32), (4u32, 226u32), (1u32, 227u32)] {
+        if (now & bit) == (was & bit) { continue }
+        let kind: u32 = if (now & bit) != 0u32 { 5 } else { 6 }
+        r.say("[$kind,0,$scan,${sdl_mods(now)},0]")
+    }
+}
+
+fn near_to(a: i32, b: i32) -> bool { a - b < 5 && b - a < 5 }
+
+/// The pointer, in 1/16 points from the corner of the pane.
+pub fn Ray.point(mut r: Ray, ev: ui.engine.HostEvent, x16: i32, y16: i32, now: u64) {
+    let x = ((x16.to_f32() / 16.0 - r.left) / r.zoom).to_i32()
+    let y = ((y16.to_f32() / 16.0 - r.top) / r.zoom).to_i32()
+    let m = sdl_mods(ev.mods & 15u32)
+    if ev.kind == ui.engine.EV_MOVE { r.say("[1,$x,$y,$m,${r.buttons}]"); return }
+    let button: u32 = match ui.engine.button_from_mods(ev.mods) { .Left => 1u32, .Middle => 2u32, .Right => 3u32 }
+    let bit = 1u32 << (button - 1u32)
+    if ev.kind == ui.engine.EV_DOWN {
+        let near = near_to(x, r.click_x) && near_to(y, r.click_y)
+        r.clicks = if near && now - r.click_ns < DOUBLE_NS { r.clicks + 1u32 } else { 1u32 }
+        r.click_ns = now
+        r.click_x = x
+        r.click_y = y
+        r.buttons = r.buttons | bit
+        r.say("[2,$x,$y,$m,$button,${r.clicks}]")
+    } else {
+        r.buttons = r.buttons & (7u32 ^ bit)
+        r.say("[3,$x,$y,$m,$button,${r.clicks}]")
+    }
+}
+
+pub fn Ray.wheel(mut r: Ray, ev: ui.engine.HostEvent) {
+    if r.web {
+        // A trackpad counts in sixteenths of a point; a notch of a wheel is a few lines.
+        let k = if ui.engine.wheel_precise(ev.mods) { 16.0 } else { 0.4 }
+        r.say("W ${-ev.a.to_f64() / k} ${-ev.b.to_f64() / k} ${sdl_mods(ev.mods & 15u32)}")
+        return
+    }
+    // The editor counts a trackpad in tenths of a point.
+    let k = if ui.engine.wheel_precise(ev.mods) { 160.0 } else { 16.0 }
+    let (dx, dy) = (-ev.a.to_f64() / k, ev.b.to_f64() / k)
+    if dx != 0.0 || dy != 0.0 { r.say("[4,$dx,$dy,${sdl_mods(ev.mods & 15u32)}]") }
+}
+
+/// The keyboard went elsewhere.
+pub fn Ray.blur(mut r: Ray) {
+    r.release_all()
+    r.shift(0u32)
+    r.buttons = 0u32
+    r.say("[8]")
+}
+
+/// The pointer went out of the pane.
+pub fn Ray.leave(mut r: Ray) { if r.is_guest() { r.say("[12]") } }
+
+/// Opens a scene file as if it were dropped on the editor.
+pub fn Ray.open_file(mut r: Ray, path: str) {
+    let line = "[10"
+    for b in std.bytes.of_str(path) { line = "$line,$b" }
+    r.say("$line]")
+}
+
+/// Whether the editor is still there. When it has ended, says why, or nothing if it was asked to.
+fn Ray.ended(mut r: Ray) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    if r.pid == 0u32 { return .None }
+    if r.is_guest() {
+        // Its shell has seen how it ended, and says so.
+        if alive(r.pid) { return .None }
+        r.stop()
+        return .Some("")
+    }
+    let pid = r.pid.to_i32()
+    let how: Option<std.sys.Exit> = try { std.sys.peek_child_exit(pid)? } catch { _ => .Some(.Unknown) }
+    let .Some(exit) = how else { return .None }
+    let errors = try { std.sys.Fs.read_text(std.path.join(r.dir, ERRORS))? } catch { _ => "" }
+    r.pid = 0u32
+    r.stop()
+    if exit == (std.sys.Exit.Code { code: 0u8 }) { return .Some("") }
+    let last = ""
+    for line in errors.split("\n") { if !line.trim().is_empty() && !line.starts_with("Bloo3D-Ray Studio |") && !line.starts_with("[pick worker]") { last = line.trim() } }
+    .Some("Bloo3D-Ray stopped; this is the viewer. $last")
+}
+
+/// Ends the editor at once and clears its folder.
+fn Ray.stop(mut r: Ray) needs { std.sys.Fs, std.sys.Process } {
+    // Without its editor the relay ends by itself, and ends the hidden window.
+    if r.pid != 0u32 { let _ = try std.sys.Process.kill(r.pid.to_u64(), 9) }
+    if !r.dir.is_empty() { let _ = try std.sys.Fs.remove_tree(r.dir) }
+    r = Ray.none()
+}
+
+/// Whether the editor has just refused to close, because changes would be lost.
+fn Ray.asks(r: Ray) -> bool needs { std.sys.Fs } {
+    if r.pid == 0u32 { return false }
+    let note = std.path.join(r.dir, UNSAVED)
+    if !(std.sys.Fs.exists(note) ?? false) { return false }
+    let _ = try std.sys.Fs.remove(note)
+    true
+}
+
+/// A frame file: "W H", a line break, and the rows from the bottom up, 3 bytes a pixel.
+pub fn frame_size(head: [u8]) -> Option<(u64, u64, u64)> {
+    let n: [u64; 2] = [0, 0]
+    let at: u64 = 0
+    for i in 0..std.num.min(head.len, 24) {
+        let c = head[i]
+        if c == 10u8 { return if at == 1 && n[0] > 0 && n[1] > 0 { .Some((n[0], n[1], i + 1)) } else { .None } }
+        if c == 32u8 { at += 1; if at > 1 { return .None }; continue }
+        if c < 48u8 || c > 57u8 { return .None }
+        n[at] = n[at] * 10 + (c - 48u8).to_u64()
+        if n[at] > 32768 { return .None }
+    }
+    .None
+}
+
+/// Copies the top left `w` by `h` pixels of a frame, top row first, as RGBA.
+pub fn crop(frame: [u8], w: u64, h: u64, mut out: Vec<u8>) -> bool {
+    let .Some((fw, fh, start)) = frame_size(frame) else { return false }
+    if w == 0 || h == 0 || w > fw || h > fh || frame.len < start + fw * fh * 3 { return false }
+    if out.len() != w * h * 4 { out.resize_u8(w * h * 4, 255u8) }
+    let to: u64 = 0
+    for y in 0..h {
+        let from = start + (fh - 1 - y) * fw * 3
+        for _ in 0..w {
+            out[to] = frame[from]
+            out[to + 1] = frame[from + 1]
+            out[to + 2] = frame[from + 2]
+            out[to + 3] = 255u8
+            to += 4
+            from += 3
+        }
+    }
+    true
+}
+
+/// Takes the newest frame. Returns its size in pixels when it is new and `out` holds it.
+fn Ray.look(mut r: Ray, mut out: Vec<u8>) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    if r.pid == 0u32 || r.page_w == 0 { return .None }
+    let path = std.path.join(r.dir, FRAME)
+    let stamp = stamp_of(path)
+    if stamp is .None || stamp == r.seen { return .None }
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { _ => return .None }
+    let size: Option<(u64, u64)> = .None
+    if frame_size(map.view_of()) is .Some((fw, _, _)) {
+        let k = fw.to_f64() / std.num.max(r.w, 1).to_f64()
+        let (w, h) = ((r.page_w.to_f64() * k).to_u64(), (r.page_h.to_f64() * k).to_u64())
+        if crop(map.view_of(), w, h, mut out) { size = .Some((w, h)) }
+    }
+    let _ = try map.close()
+    if size is .Some(_) { r.seen = stamp }
+    size
+}

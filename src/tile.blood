@@ -1,0 +1,402 @@
+/// One tile: a shell, and what it may show in front of it. `afna open` puts the editor there and
+/// `afna run` a program; when they end, the terminal is back as it was.
+namespace afna
+
+/// Set in the shells Afenestra starts: the file `afna open` leaves a scene's path in.
+const MAILBOX: str = "AFNA_OPEN"
+/// How long a second close means "lose the changes".
+const WARNED_NS: u64 = 30_000_000_000
+const FONT_PT: f32 = 13.0
+/// How many rounds a copied selection is waited for.
+const COPY_LOOKS: u64 = 400
+/// Notes the shell's process number and becomes the shell, for `folder_of` and `busy`.
+const START: str = r#"echo $$ >"$AFNA_OPEN.pid"; exec "$0" "$@""#
+
+pub struct Tile {
+    id: u64
+    f: Face3
+    s: Stage
+    /// What is in front of the terminal: the editor or a program.
+    r: Ray
+    /// The editor while a program is in front of it, or a program that has not drawn yet.
+    rest: Ray
+    mailbox: str
+    title: str = ""
+    actions: Vec<ui.terminal.PaneAction> = []
+    tracker: ui.terminal.InputTracker
+    /// Scenes go to the viewer, not to the editor.
+    plain: bool = false
+    /// The viewer has a scene.
+    viewing: bool = false
+    /// The terminal is shown although there is a picture.
+    flip: bool = false
+    /// The shell is gone, but the editor or a program holds the tile open.
+    ended: bool = false
+    /// Whether the terminal was told that it has the keyboard, and whether the picture has it.
+    keys: bool = true
+    held: bool = false
+    /// What the web page last said about itself.
+    page: str = ""
+    /// When it last refused to close.
+    warned: u64 = 0
+}
+
+fn Tile.new(id: u64, mailbox: str, metrics: ui.terminal.CellMetrics, size: vt.GridSize, icons: bool, plain: bool) -> Tile {
+    let model = blank_model()
+    let home = Orbit.home(model)
+    let pane = ui.terminal.PaneState.new(size.rows, size.cols, .Dark)
+    pane.set_metrics(metrics, FONT_PT)
+    pane.color_emoji_icons = icons
+    Tile {
+        id, plain, mailbox: mailbox.clone()
+        f: Face3 { pane: move pane, area: NOWHERE, body: NOWHERE, image: ui.ImageId.none(), addr: Address {} }
+        s: Stage { model: move model, home, cam: home, path: "", stamp: .None, canvas: Canvas.new(), small: [] }
+        r: Ray.none(), rest: Ray.none(), tracker: ui.terminal.InputTracker.new()
+    }
+}
+
+/// What belongs in front now.
+fn Tile.wants(t: Tile) -> Front {
+    if t.flip { .Terminal } else if t.r.shows() { .Ray } else if t.viewing && !t.r.on() { .Viewer } else { .Terminal }
+}
+
+/// Its name in the title bar.
+fn Tile.called(t: Tile) -> str {
+    let name = if t.r.shows() && t.r.web { if t.f.addr.title.is_empty() { t.f.addr.url.clone() } else { t.f.addr.title.clone() } } else if t.r.shows() && t.r.is_guest() { t.r.name.clone() } else { t.title.clone() }
+    if name.is_empty() { "Afenestra" } else { name }
+}
+
+const NOWHERE: Area = Area { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+fn shell_args(shell: str) -> Vec<str> {
+    for known in ["zsh", "bash", "fish"] {
+        if shell == known || shell.ends_with("/$known") { return ["-l"] }
+    }
+    []
+}
+
+/// Starts the user's shell for a tile.
+fn start_shell(mailbox: str, cwd: str, size: vt.GridSize) -> ui.terminal.LocalSession
+needs { std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    let args: Vec<str> = ["-c", START.clone(), shell.clone()]
+    for a in shell_args(shell) { args.push(a.clone()) }
+    let env = [("TERM_PROGRAM", "afna"), ("TERM_PROGRAM_VERSION", VERSION.clone()), (MAILBOX.clone(), mailbox.clone()), (RAY_OWNER.clone(), "${std.sys.Process.pid()}")]
+    ui.terminal.LocalSession.spawn_with_env("/bin/sh", args, cwd, size, env)?
+}
+
+fn shell_pid(mailbox: str) -> Option<u64> needs { std.sys.Fs } {
+    let n = std.num.parse_u64((try { std.sys.Fs.read_text("$mailbox.pid")? } catch { _ => "" }).trim()) ?? 0
+    if n > 1 { .Some(n) } else { .None }
+}
+
+/// What a small system tool prints, or nothing.
+fn told(program: str, move args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    try { std.sys.Process.run(cmd)?.stdout } catch { _ => "" }
+}
+
+/// The folder the shell is in now, where a new tile starts.
+fn folder_of(mailbox: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(pid) = shell_pid(mailbox) else { return .None }
+    if !(std.os.target() is .MacOs) { return try { .Some(std.sys.Fs.resolve("/proc/$pid/cwd")?) } catch { _ => .None } }
+    for line in told("/usr/sbin/lsof", ["-a", "-p", "$pid", "-d", "cwd", "-Fn"]).split("\n") {
+        if line.starts_with("n/") { return .Some(line[1..line.len].clone()) }
+    }
+    .None
+}
+
+/// Whether the shell is running something: then the terminal belongs to another process group.
+fn busy(mailbox: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some(pid) = shell_pid(mailbox) else { return false }
+    let n: Vec<str> = []
+    for p in told("/bin/ps", ["-o", "pgid=,tpgid=", "-p", "$pid"]).trim().split(" ") { if !p.is_empty() { n.push(p.clone()) } }
+    n.len() == 2 && n[0] != n[1]
+}
+
+/// Sends what the terminal asks for to the shell or the clipboard.
+fn obey(mut t: Tile, mut shell: ui.terminal.LocalSession, mut sh: ui.Window, now: u64) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    // A paste makes new actions, so go round until there are none.
+    while !t.actions.is_empty() {
+        let batch = std.mem.replace(mut t.actions, [])
+        for act in move batch {
+            match move act {
+                .SendBytes(bytes) => {
+                    // A shell that is gone is noticed when its output ends.
+                    let _ = try shell.send(bytes.view_of())
+                }
+                .ResizePty { size, pixels } => { let _ = try shell.resize(size, pixels) }
+                .CopyText(words) => { let _ = sh.clipboard_write(words) }
+                .RequestPaste => {
+                    if sh.clipboard_read() is .Some(words) {
+                        if !words.is_empty() { t.f.pane.handle_input(.Paste(words), now, mut t.actions) }
+                    }
+                }
+                .TitleChanged(title) => { t.title = move title; t.f.pane.dirty = true }
+                .Bell | .OpenLink(_) | .CwdChanged(_) | .OscExt(_) | .TmuxControl(_) => {}
+            }
+        }
+    }
+}
+
+/// Reads what the shell wrote, a bounded amount at a time. Returns false once it has ended.
+fn listen(
+    mut t: Tile, mut shell: ui.terminal.LocalSession, mut sh: ui.Window, mut rx: std.bytes.Bytes, now: u64, mut heard: bool
+) -> bool needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let _ = try shell.flush_tx()
+    for _ in 0..16u64 {
+        rx.clear()
+        let got = try { shell.poll_read(mut rx)? } catch { _ => ui.terminal.PollRead.Eof }
+        match got {
+            .Ready(_) => {
+                heard = true
+                t.f.pane.feed_deferred(rx.view_of(), now, mut t.actions)
+                obey(mut t, mut shell, mut sh, now)
+            }
+            .Pending => return true,
+            .Eof => return false,
+        }
+    }
+    true
+}
+
+/// Opens a scene in this tile: in the editor, or in the viewer without one.
+fn Tile.open(mut t: Tile, path: str, wide: u64, high: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    t.f.pane.dirty = true
+    if t.r.is_guest() || t.rest.is_guest() {
+        let name = if t.r.is_guest() { t.r.name.clone() } else { t.rest.name.clone() }
+        t.f.problem = "$name runs in this tile. Open the scene in another one."
+        return
+    }
+    t.flip = false
+    t.f.problem = ""
+    if t.r.on() {
+        t.r.open_file(path)
+        t.s.path = path.clone()
+        return
+    }
+    if !t.plain && ray_home() is .Some(home) {
+        match move try Ray.start(home, path, "${t.mailbox}.ray", wide, high) {
+            .Ok(r) => {
+                t.r = move r
+                t.s.path = path.clone()
+                t.viewing = false
+                t.f.caption = "starting Bloo3D-Ray"
+                return
+            }
+            .Err(_) => { t.view(path); t.f.problem = "Bloo3D-Ray could not be started: it needs node on the PATH"; return }
+        }
+    }
+    t.view(path)
+}
+
+/// Opening is a fresh start, even for the scene that is already there.
+fn Tile.view(mut t: Tile, path: str) needs { std.sys.Fs } {
+    t.s.path = ""
+    t.s.show(path, mut t.f)
+    t.viewing = true
+}
+
+fn Tile.unview(mut t: Tile) {
+    t.viewing = false
+    t.s.path = ""
+    t.f.caption = ""
+    t.f.pane.dirty = true
+}
+
+/// Looks for what `afna open` or `afna run` left, and for a new version of the viewer's scene.
+fn Tile.look_around(mut t: Tile, wide: u64, high: u64, now_ns: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Fs.exists(t.mailbox) ?? false {
+        let note = try { std.sys.Fs.read_text(t.mailbox)? } catch { _ => "" }
+        let _ = try std.sys.Fs.remove(t.mailbox)
+        if Guest.read(note) is .Some(g) {
+            // The one before has ended, or the command would have refused.
+            if t.r.is_guest() { t.r.stop(); t.r = std.mem.replace(mut t.rest, Ray.none()) }
+            if t.rest.on() { t.rest.stop() }
+            t.rest = Ray.guest(g, now_ns)
+            t.page = ""
+        } else if !note.is_empty() { t.open(note, wide, high) }
+    }
+    if !t.viewing || t.s.path.is_empty() { return }
+    let now = stamp_of(t.s.path)
+    // A file that is gone for a moment is being saved.
+    if now is .Some(_) && now != t.s.stamp {
+        let path = t.s.path.clone()
+        t.s.show(path, mut t.f)
+    }
+}
+
+/// Lets a program in front once it has drawn. Until then the tile stays as it is, and what the program
+/// prints can be read. An editor that was there goes on unseen.
+fn Tile.admit(mut t: Tile, now: u64) needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process } {
+    if !t.rest.is_guest() { return }
+    t.rest.fit(t.f.body.w, t.f.body.h)
+    t.rest.flush()
+    if t.rest.shot() is .Some(_) {
+        t.r.blur()
+        t.r.flush()
+        t.held = false
+        std.mem.swap(mut t.r, mut t.rest)
+        t.flip = false
+        t.f.problem = ""
+        return
+    }
+    let name = t.rest.name.clone()
+    if t.rest.ended() is .Some(_) { return }
+    if t.rest.since != 0 && now - t.rest.since > SILENT_NS {
+        t.rest.since = 0
+        t.f.problem = "$name has drawn nothing here. Only programs with SDL2 and OpenGL can."
+        t.f.pane.dirty = true
+    }
+}
+
+/// Shows what the editor or a program has drawn. When it has ended, what was there before comes back.
+fn Tile.attend(mut t: Tile, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs, std.sys.ProcSys, std.sys.Process } {
+    if !t.r.on() { return }
+    t.r.fit(t.f.body.w, t.f.body.h)
+    t.r.flush()
+    if t.r.is_guest() {
+        t.r.look_guest(mut t.f, mut sh)
+        if t.r.web { t.browse(sh) }
+        if t.r.ended() is .None { return }
+        t.r = std.mem.replace(mut t.rest, Ray.none())
+        // Its last picture is shown again, and it hears the size of the tile anew.
+        t.r.seen = .None
+        t.r.page_w = 0
+        t.s.stale = true
+        t.f.pane.dirty = true
+        if t.viewing { t.f.caption = caption(t.s.model) }
+        return
+    }
+    if t.r.look(mut t.s.small) is .Some((w, h)) {
+        t.f.image = sh.replace_image(t.f.image, t.s.small, w, h)
+        t.f.image_x = 0.0
+        t.f.image_y = 0.0
+        t.f.image_w = t.r.page_w.to_f32()
+        t.f.image_h = t.r.page_h.to_f32()
+        t.f.caption = ""
+        t.f.pane.dirty = true
+    }
+    // After /quit in the editor.
+    if t.r.asks() { t.warn("The scene has unsaved changes. /save NAME keeps them; close the tile twice to lose them.") }
+    if t.r.ended() is .Some(why) {
+        let path = t.s.path.clone()
+        t.unview()
+        t.s.stale = true
+        if !why.is_empty() {
+            if !path.is_empty() { t.view(path) }
+            t.f.problem = why
+        }
+    }
+}
+
+/// Whether the keyboard belongs to the page or its address, not to the terminal.
+fn Tile.browsing(t: Tile) -> bool { t.f.addr.on && (t.f.addr.typing || t.f.front == .Ray) }
+
+/// Looks at what a web page wrote beside its pictures.
+fn Tile.browse(mut t: Tile, sh: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
+    let unseen = t.f.hidden || t.flip
+    if unseen != t.r.unseen { t.r.unseen = unseen; t.r.say(if unseen { "H 1" } else { "H 0" }) }
+    let note = try { std.sys.Fs.read_text(std.path.join(t.r.dir, PAGE_FILE))? } catch { _ => return }
+    if note != t.page {
+        if t.f.addr.hear(note) is .Some(words) { t.f.problem = words }
+        // Without an address there is only one thing to do.
+        if t.page.is_empty() && t.f.addr.url == "about:blank" { t.f.addr.edit() }
+        t.page = note
+        t.f.pane.dirty = true
+    }
+    if t.r.copying == 0 { return }
+    // The selection is asked for by a key, and only then the clipboard changes.
+    t.r.copying -= 1
+    let clip = std.path.join(t.r.dir, CLIP_FILE)
+    let got: Option<str> = try std.sys.Fs.read_text(clip)
+    if got is .Some(words) {
+        let _ = try std.sys.Fs.remove(clip)
+        let _ = sh.clipboard_write(words)
+        t.r.copying = 0
+    }
+}
+
+/// Goes where the address bar says.
+fn Tile.visit(mut t: Tile, words: str) {
+    if address_of(words) is .Some(url) { t.r.say("G $url") }
+    t.f.pane.dirty = true
+}
+
+/// Runs a shortcut of the page or its address bar.
+fn Tile.want(mut t: Tile, what: Want, sh: ui.Window) needs { ui.WindowHost } {
+    t.f.pane.dirty = true
+    match what {
+        .Address => t.f.addr.edit()
+        .Reload => t.r.say("R")
+        .Back => t.r.say("B")
+        .Forward => t.r.say("F")
+        .Copy | .Cut => {
+            if !t.f.addr.typing { t.r.copying = COPY_LOOKS; t.r.say(if what == .Cut { "C x" } else { "C" }) }
+            else if t.f.addr.all { let _ = sh.clipboard_write(t.f.addr.typed()); if what == .Cut { t.f.addr.put("") } }
+        }
+        .Paste => {
+            if sh.clipboard_read() is .Some(words) { if t.f.addr.typing { t.f.addr.put(words) } else { t.r.paste(words) } }
+        }
+    }
+}
+
+fn Tile.warn(mut t: Tile, words: str) {
+    t.f.problem = words.clone()
+    t.f.pane.dirty = true
+}
+
+/// Whether the tile may close. It refuses once while something would be lost, and says what.
+fn Tile.lets_go(mut t: Tile, now: u64) -> bool needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Clock } {
+    if t.warned != 0 && now - t.warned < WARNED_NS { return true }
+    if t.r.on() || t.rest.on() {
+        if let_go_all(mut t.r, mut t.rest, mut t.f) { return true }
+        t.flip = false
+    } else if !t.ended && busy(t.mailbox) {
+        t.warn("Something is still running here. Close again to end it.")
+    } else { return true }
+    t.warned = now
+    false
+}
+
+/// Asks everything in the tile to close, the program before the editor behind it.
+fn let_go_all(mut r: Ray, mut rest: Ray, mut f: Face3) -> bool needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Clock } {
+    if !let_go(mut r, mut f) { return false }
+    if rest.is_guest() { rest.stop() }
+    if !rest.on() { return true }
+    r = std.mem.replace(mut rest, Ray.none())
+    r.seen = .None
+    r.page_w = 0
+    let_go(mut r, mut f)
+}
+
+/// Asks the editor to close. False when it would lose changes: then the tile says so.
+fn let_go(mut r: Ray, mut f: Face3) -> bool needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Clock } {
+    if !r.on() { return true }
+    let name = if r.is_guest() { r.name.clone() } else { "Bloo3D-Ray" }
+    r.say("[11]")
+    r.flush()
+    for _ in 0..200u64 {
+        if r.ended() is .Some(_) { return true }
+        if r.asks() {
+            f.problem = "The scene has unsaved changes. /save NAME keeps them; close again to lose them."
+            f.pane.dirty = true
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    // It is busy, and nobody knows what it holds.
+    f.problem = "$name does not answer. Close again to end it without saving."
+    f.pane.dirty = true
+    false
+}
+
+/// Ends what is left of a tile and clears its files.
+fn Tile.clear(mut t: Tile, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    t.r.stop()
+    t.rest.stop()
+    t.f.pane.release_gpu_media(mut sh)
+    sh.release_image(t.f.image)
+    for end in ["", ".run", ".pid"] { let _ = try std.sys.Fs.remove("${t.mailbox}$end") }
+}

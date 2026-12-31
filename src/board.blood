@@ -1,0 +1,308 @@
+/// The window: its tiles, which one has the keyboard, and where events go.
+namespace afna
+
+/// Everything the window shows.
+pub struct Board {
+    tiles: Vec<Tile> = []
+    tree: Tree
+    plan: Plan
+    focus: u64 = 0
+    /// The focused tile fills the window.
+    zoom: bool = false
+    w: f32
+    h: f32
+    /// Kept free above the tiles for the title bar and its buttons.
+    top: f32 = 0.0
+    title: str = "Afenestra"
+    /// Whether the window has the keyboard.
+    active: bool = true
+    todo: Vec<Act> = []
+}
+
+pub fn Board.new(w: f32, h: f32, top: f32) -> Board {
+    let b = Board { tree: Tree.one(0), plan: Plan { places: [], bars: [] }, w, h, top }
+    b.plan = b.tree.plan(b.room())
+    b
+}
+
+fn Board.room(b: Board) -> Area { Area { x: 0.0, y: b.top, w: b.w, h: std.f32.max(b.h - b.top, 0.0) } }
+
+fn Board.index(b: Board, id: u64) -> Option<u64> {
+    for i in 0..b.tiles.len() { if b.tiles[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The tile under a point of the window.
+fn Board.at(b: Board, x: f32, y: f32) -> Option<u64> {
+    if b.zoom { return if b.room().contains(x, y) { b.index(b.focus) } else { .None } }
+    b.index(b.plan.tile_at(x, y)?)
+}
+
+/// Gives every tile its place, and tells the terminals that changed.
+fn Board.arrange(mut b: Board, now: u64) {
+    b.plan = b.tree.plan(b.room())
+    if b.plan.places.len() < 2 { b.zoom = false }
+    let marked = !b.zoom && b.plan.places.len() > 1
+    for i in 0..b.tiles.len() {
+        let id = b.tiles[i].id
+        b.tiles[i].f.hidden = b.zoom && id != b.focus
+        b.tiles[i].f.pane.dirty = true
+        if b.tiles[i].f.hidden { continue }
+        let area = b.room()
+        if !b.zoom { for p in b.plan.places { if p.id == id { area = p.area } } }
+        let body = inner(area, marked, b.tiles[i].f.addr.on)
+        b.tiles[i].f.area = area
+        if body == b.tiles[i].f.body { continue }
+        b.tiles[i].f.body = body
+        b.tiles[i].s.stale = true
+        b.tiles[i].s.moved_ns = now
+        if body.w >= 1.0 && body.h >= 1.0 {
+            b.tiles[i].f.pane.handle_input(.Resize { width_pt: body.w, height_pt: body.h }, now, mut b.tiles[i].actions)
+        }
+    }
+}
+
+/// Decides what each tile shows, and passes the keyboard to the focused one.
+fn Board.settle(mut b: Board, now: u64) {
+    let turned = false
+    for i in 0..b.tiles.len() {
+        let web = b.tiles[i].r.shows() && b.tiles[i].r.web
+        if web == b.tiles[i].f.addr.on { continue }
+        b.tiles[i].f.addr = Address { on: web }
+        b.tiles[i].page = ""
+        turned = true
+    }
+    if turned { b.arrange(now) }
+    for i in 0..b.tiles.len() {
+        let front = b.tiles[i].wants()
+        let focused = b.tiles[i].id == b.focus
+        let mine = b.active && focused && !b.tiles[i].f.addr.typing
+        let (keys, held) = (mine && front == .Terminal, mine && front == .Ray)
+        if focused { b.title = b.tiles[i].called() }
+        if front != b.tiles[i].f.front {
+            b.tiles[i].f.front = front
+            b.tiles[i].f.pane.dirty = true
+            b.tiles[i].s.stale = true
+        }
+        if keys != b.tiles[i].keys {
+            b.tiles[i].keys = keys
+            b.tiles[i].f.pane.handle_input(.Focus(keys), now, mut b.tiles[i].actions)
+            b.tiles[i].f.pane.dirty = true
+        }
+        if b.tiles[i].held && !held { b.tiles[i].r.blur() }
+        b.tiles[i].held = held
+    }
+}
+
+@derive(Copy, Eq)
+enum Grip { None, Terminal, Divider, Turn, Slide, Ray }
+
+/// The pointer, and what it holds in which tile.
+struct Hand { x: f32 = 0.0, y: f32 = 0.0, grip: Grip = .None, tile: u64 = 0, over: Option<u64> = .None, bar: Option<Bar> = .None }
+
+/// Passes an event to a tile's terminal, with the pointer counted from its corner.
+fn to_terminal(ev: ui.engine.HostEvent, mut t: Tile, x: f32, y: f32, sh: ui.Window, now: u64) needs { ui.WindowHost } {
+    if t.f.pane.has_pending_snapshot() { t.f.pane.flush_snapshot() }
+    let body = t.f.body
+    let local = ev
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        local.a = ev.a - (body.x * 16.0).to_i32()
+        local.b = ev.b - (body.y * 16.0).to_i32()
+    }
+    local.t_ns = now
+    let typed = if (ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT) && sh.has_cap(ui.CAP_IME) {
+        ui.field_ime_text(sh.host_handle(), ev)
+    } else { "" }
+    let context = ui.terminal.InputContext {
+        overlay_open: !(t.f.pane.overlay is .None)
+        has_selection: t.f.pane.selection is .Some(_)
+    }
+    let input = ui.terminal.translate_host_event(
+        local, t.f.pane.metrics, t.f.pane.term.size(), x - body.x, y - body.y, context, typed, mut t.tracker,
+    )
+    if input is .Some(i) { t.f.pane.handle_input(i, now, mut t.actions) }
+}
+
+/// Whether a point of the window is in the address bar of a tile.
+fn in_bar(t: Tile, y: f32) -> bool { t.f.addr.on && y < t.f.body.y && y >= t.f.body.y - BAR_PT }
+
+/// Passes a pointer event to the editor or a program, counted from the corner of its tile.
+fn to_ray(ev: ui.engine.HostEvent, mut t: Tile, now: u64) {
+    t.r.point(ev, ev.a - (t.f.body.x * 16.0).to_i32(), ev.b - (t.f.body.y * 16.0).to_i32(), now)
+}
+
+fn on_pointer(ev: ui.engine.HostEvent, mut b: Board, mut hand: Hand, sh: ui.Window, now: u64) needs { ui.WindowHost } {
+    let (x, y) = (ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+    let (dx, dy) = ((x - hand.x).to_f64(), (y - hand.y).to_f64())
+    let under = b.at(x, y)
+    let over: Option<u64> = if under is .Some(i) { .Some(b.tiles[i].id) } else { .None }
+    if hand.grip != .Ray && hand.over != over {
+        if hand.over is .Some(id) { if b.index(id) is .Some(i) { b.tiles[i].r.leave() } }
+        hand.over = over
+    }
+    hand.x = x
+    hand.y = y
+    if ev.kind == ui.engine.EV_DOWN {
+        // One gesture at a time: a second button waits for the first to be let go. A program may
+        // hold several at once.
+        if hand.grip != .None && hand.grip != .Ray { return }
+        if hand.grip == .None {
+            let bar: Option<Bar> = if b.zoom { .None } else { b.plan.bar_at(x, y) }
+            if bar is .Some(_) { hand.grip = .Divider; hand.bar = bar; return }
+            let .Some(i) = under else { return }
+            b.focus = b.tiles[i].id
+            if in_bar(b.tiles[i], y) {
+                match knob_at(x - b.tiles[i].f.body.x) {
+                    .Back => b.todo.push(.Page { what: .Back })
+                    .Forward => b.todo.push(.Page { what: .Forward })
+                    .Reload => b.todo.push(.Page { what: .Reload })
+                    // A second click puts the caret at the end.
+                    .Field => { if b.tiles[i].f.addr.typing { b.tiles[i].f.addr.all = false } else { b.tiles[i].f.addr.edit() } }
+                }
+                b.tiles[i].f.pane.dirty = true
+                b.settle(now)
+                return
+            }
+            b.tiles[i].f.addr.typing = false
+            b.settle(now)
+            hand.tile = b.focus
+            b.tiles[i].f.problem = ""
+            b.tiles[i].f.pane.dirty = true
+            let plain = ui.engine.button_from_mods(ev.mods) is .Left && (ev.mods & 2u32) == 0u32
+            hand.grip = match b.tiles[i].f.front { .Terminal => .Terminal, .Ray => .Ray, .Viewer => if plain { .Turn } else { .Slide } }
+        }
+    }
+    if hand.grip == .Divider {
+        if hand.bar is .Some(bar) { b.tree.drag(bar, x, y); b.arrange(now) }
+        if ev.kind == ui.engine.EV_UP { hand.grip = .None }
+        return
+    }
+    let target = if hand.grip == .None { under } else { b.index(hand.tile) }
+    // The tile may have closed under the pointer.
+    let .Some(i) = target else { hand.grip = .None; return }
+    if hand.grip == .None && in_bar(b.tiles[i], y) { return }
+    match hand.grip {
+        .Terminal => to_terminal(ev, mut b.tiles[i], x, y, sh, now)
+        .Turn => { if dx != 0.0 || dy != 0.0 { b.tiles[i].s.aim(b.tiles[i].s.cam.turned(dx * 0.008, dy * 0.008), now) } }
+        .Slide => {
+            let size = std.f32.min(b.tiles[i].f.body.w, b.tiles[i].f.body.h).to_f64()
+            if dx != 0.0 || dy != 0.0 { b.tiles[i].s.aim(b.tiles[i].s.cam.slid(dx, dy, size), now) }
+        }
+        .Ray => to_ray(ev, mut b.tiles[i], now)
+        .None | .Divider => {
+            if b.tiles[i].f.front == .Ray { to_ray(ev, mut b.tiles[i], now) }
+            else if b.tiles[i].f.front == .Terminal { to_terminal(ev, mut b.tiles[i], x, y, sh, now) }
+        }
+    }
+    // The editor may hold two buttons at once.
+    if ev.kind == ui.engine.EV_UP && (hand.grip != .Ray || b.tiles[i].r.buttons == 0u32) { hand.grip = .None }
+}
+
+/// Handles one event. Returns false when the window should close. Shortcuts are left in `todo`.
+fn on_event(ev: ui.engine.HostEvent, mut b: Board, mut hand: Hand, sh: ui.Window, now: u64) -> bool needs { ui.WindowHost } {
+    if ev.kind == ui.engine.EV_QUIT { return false }
+    if ev.kind == ui.engine.EV_RESIZE {
+        b.w = ev.a.to_f32() / 16.0
+        b.h = ev.b.to_f32() / 16.0
+        let k = scale_of(sh, false)
+        for i in 0..b.tiles.len() {
+            let m = b.tiles[i].f.pane.metrics
+            if k != m.scale_factor { b.tiles[i].f.pane.set_metrics(ui.terminal.CellMetrics { scale_factor: k, ..m }, FONT_PT) }
+        }
+        b.arrange(now)
+        return true
+    }
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        on_pointer(ev, mut b, mut hand, sh, now)
+        return true
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        let .Some(i) = b.at(hand.x, hand.y) else { return true }
+        match b.tiles[i].f.front {
+            .Ray => b.tiles[i].r.wheel(ev)
+            .Terminal => to_terminal(ev, mut b.tiles[i], hand.x, hand.y, sh, now)
+            .Viewer => {
+                let notch = if ui.engine.wheel_precise(ev.mods) { 0.004 } else { 0.08 }
+                let turns = std.f64.clamp(ev.b.to_f64() / 16.0 * notch, -1.0, 1.0)
+                if turns != 0.0 { b.tiles[i].s.aim(b.tiles[i].s.cam.zoomed(std.f64.exp(-turns)), now) }
+            }
+        }
+        return true
+    }
+    if ev.kind == ui.engine.EV_BLUR || ev.kind == ui.engine.EV_FOCUS {
+        b.active = ev.kind == ui.engine.EV_FOCUS
+        if !b.active { hand.grip = .None }
+        b.settle(now)
+        return true
+    }
+    if ev.kind == ui.engine.EV_KEY {
+        if b.index(b.focus) is .Some(i) {
+            if b.tiles[i].browsing() {
+                if want_of(ev.a, ev.mods) is .Some(what) { b.todo.push(.Page { what }); return true }
+            }
+        }
+        if act_of(ev.a, ev.mods, std.os.target() is .MacOs) is .Some(act) {
+            if (ev.mods & ui.engine.MOD_REPEAT) == 0u32 { b.todo.push(act) }
+            return true
+        }
+    }
+    let .Some(i) = b.index(b.focus) else { return true }
+    // The tile has been read by whoever types on.
+    if (ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT) && (ev.mods & 1u32) == 0u32 && !b.tiles[i].f.problem.is_empty() {
+        b.tiles[i].f.problem = ""
+        b.tiles[i].f.pane.dirty = true
+    }
+    if b.tiles[i].f.addr.typing {
+        if ev.kind == ui.engine.EV_TEXT { b.tiles[i].f.addr.put(std.text.from_scalar(ev.b.to_u32())) }
+        else if ev.kind == ui.engine.EV_KEY {
+            if b.tiles[i].f.addr.key(ev.a, ev.mods) is .Some(words) { b.tiles[i].visit(words) }
+        }
+        b.tiles[i].f.pane.dirty = true
+        return true
+    }
+    match b.tiles[i].f.front {
+        .Terminal => to_terminal(ev, mut b.tiles[i], hand.x, hand.y, sh, now)
+        .Ray => {
+            if ev.kind == ui.engine.EV_KEY { b.tiles[i].r.press(ev.a, ev.mods) }
+            else if ev.kind == ui.engine.EV_TEXT { b.tiles[i].r.enter(ev.b, ev.mods) }
+            else if ev.kind == ui.engine.EV_KEY_UP { b.tiles[i].r.lift(ev.a) }
+            else if ev.kind == ui.engine.EV_MODS { b.tiles[i].r.shift(ev.mods) }
+        }
+        .Viewer => {
+            let code = if ev.kind == ui.engine.EV_TEXT { ev.b } else if ev.kind == ui.engine.EV_KEY && (ev.mods & 13u32) == 0u32 { ev.a } else { 0 }
+            if code == 113 || code == ui.engine.HOST_KEY_ESCAPE { b.tiles[i].unview() }
+            else if ev.kind == ui.engine.EV_TEXT || code >= ui.engine.HOST_KEY_UP { scene_key(code, mut b.tiles[i].s, now) }
+        }
+    }
+    true
+}
+
+fn pointer_shape(b: Board, hand: Hand) -> ui.PointerCursor {
+    let bar: Option<Bar> = if hand.grip == .Divider { hand.bar } else if hand.grip == .None && !b.zoom { b.plan.bar_at(hand.x, hand.y) } else { .None }
+    if bar is .Some(x) { return if x.axis == .Right { .ResizeEW } else { .ResizeNS } }
+    let .Some(i) = b.at(hand.x, hand.y) else { return .Default }
+    if in_bar(b.tiles[i], hand.y) { return if knob_at(hand.x - b.tiles[i].f.body.x) == .Field { .Text } else { .Default } }
+    if b.tiles[i].f.front != .Terminal { return .Default }
+    if b.tiles[i].f.pane.hover is .Some(_) { .Pointer } else { .Text }
+}
+
+/// Text goes through the input method only while a terminal has the keyboard, so accents and
+/// dead keys work there and plain letters reach the editor or a program.
+fn sync_ime(b: Board, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !sh.has_cap(ui.CAP_IME) { return }
+    let cursor = ui.ImeCursor.inactive()
+    if b.index(b.focus) is .Some(i) {
+        if b.tiles[i].f.front == .Terminal && !b.tiles[i].f.addr.typing {
+            let body = b.tiles[i].f.body
+            let m = b.tiles[i].f.pane.metrics
+            let (row, col) = match b.tiles[i].f.pane.snap.cursor {
+                .Visible { row, col, .. } => (row, col),
+                .Hidden | .ScrolledAway => (0u64, 0u64),
+            }
+            cursor = ui.ImeCursor.at(ui.Rect.new(
+                body.x + m.pad_x + col.to_f32() * m.cell_w, body.y + m.pad_y + row.to_f32() * m.cell_h, m.cell_w, m.cell_h,
+            ), 0u32, 0u32)
+        }
+    }
+    let _ = sh.set_ime_cursor(cursor)
+}

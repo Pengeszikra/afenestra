@@ -1,0 +1,108 @@
+/// The built-in viewer: what a tile shows of a scene with --view, or without Bloo3D-Ray.
+namespace afna
+
+/// Which version of a file was read last.
+@derive(Copy, Eq)
+struct Stamp { modified: i64, len: u64 }
+
+struct Stage {
+    model: Model
+    home: Orbit
+    cam: Orbit
+    path: str
+    stamp: Option<Stamp>
+    canvas: Canvas
+    small: Vec<u8>
+    /// The picture no longer matches the camera, the model or the pane.
+    stale: bool = true
+    /// The last picture was a quick one without smoothing.
+    rough: bool = false
+    moved_ns: u64 = 0
+}
+
+fn caption(m: Model) -> str {
+    let name = if m.name.is_empty() { "scene" } else { m.name.clone() }
+    "$name   ${m.objects} objects   ${m.faces} faces"
+}
+
+fn stamp_of(path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.stat(path)?
+        .Some(Stamp { modified: s.modified.ns, len: s.len })
+    } catch { _ => .None }
+}
+
+/// Reads a scene file, or says in words why it cannot be shown.
+fn load(path: str) -> Result<Model, str> needs { std.sys.Fs } {
+    try { .Ok(read_scene(std.sys.Fs.read_text(path)?)?) } catch {
+        std.sys.IoError { .. } => .Err("$path: cannot be read"),
+        std.Malformed { .. } => .Err("$path: not text"),
+        e => .Err("$path: ${e.message()}"),
+    }
+}
+
+/// Shows the scene at `path`. If it cannot be read, the old scene stays and the pane says why.
+/// Reading the same file again keeps the camera where it is.
+fn Stage.show(mut s: Stage, path: str, mut f: Face3) needs { std.sys.Fs } {
+    let again = s.path == path
+    // The stamp comes first: a write during the read is then seen as a change next time.
+    let stamp = stamp_of(path)
+    match move load(path) {
+        .Ok(m) => {
+            s.home = Orbit.home(m)
+            s.cam = if again { Orbit { radius: m.radius, ..s.cam } } else { s.home }
+            f.caption = caption(m)
+            f.problem = ""
+            s.model = move m
+            s.stale = true
+        }
+        .Err(why) => { f.problem = move why }
+    }
+    s.path = path.clone()
+    s.stamp = stamp
+    f.pane.dirty = true
+}
+
+fn Stage.aim(mut s: Stage, cam: Orbit, now: u64) {
+    s.cam = cam
+    s.stale = true
+    s.moved_ns = now
+}
+
+/// Draws the scene for the pane and hands the picture to the window. While the camera moves the
+/// picture is drawn at its plain size; at rest it is drawn twice as large and smoothed.
+fn Stage.paint(mut s: Stage, mut f: Face3, mut sh: ui.Window, fine: bool) needs { ui.WindowHost } {
+    let body = f.body
+    let k = f.pane.metrics.scale_factor
+    let w = std.f32.max((body.w * k).round(), 0.0).to_u64()
+    let h = std.f32.max((body.h * k).round(), 0.0).to_u64()
+    s.stale = false
+    s.rough = !fine
+    f.image_x = 0.0
+    f.image_y = 0.0
+    f.image_w = body.w
+    f.image_h = body.h
+    if w == 0 || h == 0 { return }
+    if fine {
+        render(s.model, s.cam, 2 * w, 2 * h, mut s.canvas)
+        halve(s.canvas, mut s.small)
+        f.image = sh.replace_image(f.image, s.small, w, h)
+    } else {
+        render(s.model, s.cam, w, h, mut s.canvas)
+        f.image = sh.replace_image(f.image, s.canvas.rgba, w, h)
+    }
+}
+
+fn scene_key(code: i32, mut s: Stage, now: u64) {
+    let step = 0.12
+    let next = if code == ui.engine.HOST_KEY_LEFT { s.cam.turned(-step, 0.0) }
+        else if code == ui.engine.HOST_KEY_RIGHT { s.cam.turned(step, 0.0) }
+        else if code == ui.engine.HOST_KEY_UP { s.cam.turned(0.0, step) }
+        else if code == ui.engine.HOST_KEY_DOWN { s.cam.turned(0.0, -step) }
+        else if code == 43 || code == 61 { s.cam.zoomed(0.85) }
+        else if code == 45 { s.cam.zoomed(1.0 / 0.85) }
+        else if code == 48 { s.home }
+        else if code == 102 || code == 70 { Orbit.fit(s.model) }
+        else { return }
+    s.aim(next, now)
+}

@@ -1,0 +1,557 @@
+/// Web pages in a tile: `afna web ADDRESS` in its shell.
+///
+/// Blood Browser has no window. It is driven through a pipe, in the words of Chrome's DevTools. This
+/// command starts it and stands between the two: to Afenestra it looks like any other program in a tile
+/// (see guest.blood), with frames in a folder and events in a file. Beside them it writes `page`, what
+/// the address bar shows, and `clip`, what the page had selected when Afenestra asked.
+namespace afna
+
+/// The first line of a note in the mailbox that is about a web page.
+const WEB_NOTE: str = "web"
+const BROWSER: str = "blood-browser"
+const PAGE_FILE: str = "page"
+const CLIP_FILE: str = "clip"
+/// Pictures are asked for one after the other while something happens, and seldom otherwise.
+const SHOT_NS: u64 = 16_000_000
+const HOT_NS: u64 = 700_000_000
+const CALM_NS: u64 = 250_000_000
+const ASLEEP_NS: u64 = 10_000_000_000
+const VEIL_NS: u64 = 1_200_000_000
+const QUALITY: u64 = 85
+/// The start of the program: descriptors 3 and 4 are the pipe the browser listens to.
+const PIPE: str = r#"exec "$0" --remote-debugging-pipe --window-size=1180,690 3<&0 4>&1 >/dev/null </dev/null"#
+
+/// What an answer of the browser is for.
+@derive(Copy, Eq)
+enum Ask { Nothing, Attach, Input, Shot, Open, Step { by: i32 }, History, Copy }
+
+/// Something for the page that has not been sent. Moves and wheel turns may still melt together.
+enum Do {
+    Move { x: i32, y: i32, mods: u32, buttons: u32 }
+    Wheel { x: i32, y: i32, dx: f64, dy: f64, mods: u32 }
+    Tell { method: str, params: str, ask: Ask }
+}
+
+struct Site {
+    dir: str
+    /// The page to open once the browser is there.
+    first: str
+    scale: f32
+    next: u64 = 1
+    target: str = ""
+    session: str = ""
+    asked: Vec<(u64, Ask)> = []
+    queue: Vec<Do> = []
+    /// Bytes for the browser.
+    out: std.bytes.Bytes
+    w: u64 = 0
+    h: u64 = 0
+    /// Nobody can see the page.
+    hidden: bool = false
+    x: i32 = 0
+    y: i32 = 0
+    /// The key that waits for its text, and the keys that are down by scan code.
+    key: Option<(i32, i32, u32, bool)> = .None
+    down: Vec<(i32, i32)> = []
+    hot: u64 = 0
+    shot_ns: u64 = 0
+    shooting: bool = false
+    /// A new page is on its way: until then the old picture stays, so no half made page flashes up.
+    veil: u64 = 0
+    last: std.bytes.Bytes
+    pixels: Vec<u8> = []
+    slot: u64 = 0
+    count: u64 = 0
+    url: str = ""
+    title: str = ""
+    loading: bool = false
+    back: bool = false
+    forward: bool = false
+    said: u64 = 0
+    words: str = ""
+    told: str = ""
+    /// Pages that opened windows of their own, which are shown here instead.
+    popped: Vec<str> = []
+    fell: bool = false
+    quit: bool = false
+}
+
+fn quote(words: str) -> str { std.json.encode(words) }
+
+fn Site.now(mut s: Site, method: str, params: str, ask: Ask) {
+    let id = s.next
+    s.next += 1
+    s.asked.push((id, ask))
+    let to = if s.session.is_empty() || method.starts_with("Target.") || method.starts_with("Browser.") { "" } else { ",\"sessionId\":\"${s.session}\"" }
+    s.out.push_str("{\"id\":$id,\"method\":\"$method\",\"params\":{$params}$to}")
+    s.out.push_byte(0u8)
+}
+
+fn Site.tell(mut s: Site, method: str, params: str) { s.queue.push(.Tell { method: method.clone(), params: params.clone(), ask: .Input }) }
+
+fn Site.say(mut s: Site, words: str) {
+    s.said += 1
+    s.words = words.replace("\n", " ")
+}
+
+fn Site.open(mut s: Site, url: str) {
+    s.url = url.clone()
+    s.loading = true
+    s.now("Page.navigate", "\"url\":${quote(url)}", .Open)
+}
+
+fn Site.fit(mut s: Site) {
+    if s.w == 0 || s.session.is_empty() { return }
+    s.now("Emulation.setDeviceMetricsOverride", "\"width\":${s.w},\"height\":${s.h},\"deviceScaleFactor\":${s.scale},\"mobile\":false", .Nothing)
+}
+
+/// SDL's modifiers in DevTools' order: Alt, Ctrl, Cmd, Shift.
+pub fn web_mods(m: u32) -> u32 { ((m & 1u32) << 3u32) | (m & 2u32) | ((m & 4u32) >> 2u32) | ((m & 8u32) >> 1u32) }
+
+/// SDL's buttons in DevTools' order: left, right, middle.
+fn web_buttons(b: u32) -> u32 { (b & 1u32) | ((b & 4u32) >> 1u32) | ((b & 2u32) << 1u32) }
+
+fn button_name(n: i32) -> str { match n { 2 => "middle", 3 => "right", _ => "left" } }
+
+/// A key as a page knows it: its name, its place on the keyboard and its old number.
+pub fn web_key(sym: i32, scan: i32) -> (str, str, u32) {
+    if scan >= 58 && scan <= 69 { let n = scan - 57; return ("F$n", "F$n", (111 + n).to_u32()) }
+    let named: Option<(str, u32)> = match scan {
+        40 => .Some(("Enter", 13u32)), 41 => .Some(("Escape", 27u32)), 42 => .Some(("Backspace", 8u32)), 43 => .Some(("Tab", 9u32))
+        73 => .Some(("Insert", 45u32)), 74 => .Some(("Home", 36u32)), 75 => .Some(("PageUp", 33u32)), 76 => .Some(("Delete", 46u32))
+        77 => .Some(("End", 35u32)), 78 => .Some(("PageDown", 34u32)), 79 => .Some(("ArrowRight", 39u32)), 80 => .Some(("ArrowLeft", 37u32))
+        81 => .Some(("ArrowDown", 40u32)), 82 => .Some(("ArrowUp", 38u32))
+        _ => .None
+    }
+    if named is .Some((name, vk)) { return (name.clone(), name, vk) }
+    match scan {
+        224 => return ("Control", "ControlLeft", 17u32), 225 => return ("Shift", "ShiftLeft", 16u32)
+        226 => return ("Alt", "AltLeft", 18u32), 227 => return ("Meta", "MetaLeft", 91u32)
+        44 => return (" ", "Space", 32u32)
+        _ => {}
+    }
+    let sign = if sym >= 32 && sym != 127 && sym < 63232 { std.text.from_scalar(sym.to_u32()) } else { "Unidentified" }
+    if scan >= 4 && scan <= 29 { let up = std.text.from_scalar((scan + 61).to_u32()); return (sign, "Key$up", (scan + 61).to_u32()) }
+    if scan >= 30 && scan <= 39 { let n = (scan - 29) % 10; return (sign, "Digit$n", (48 + n).to_u32()) }
+    let (code, vk): (str, u32) = match scan {
+        45 => ("Minus", 189), 46 => ("Equal", 187), 47 => ("BracketLeft", 219), 48 => ("BracketRight", 221), 49 => ("Backslash", 220)
+        51 => ("Semicolon", 186), 52 => ("Quote", 222), 53 => ("Backquote", 192), 54 => ("Comma", 188), 55 => ("Period", 190), 56 => ("Slash", 191)
+        _ => ("", 0)
+    }
+    (sign, code, vk)
+}
+
+fn key_params(kind: str, sym: i32, scan: i32, mods: u32, again: bool, typed: str) -> str {
+    let (key, code, vk) = web_key(sym, scan)
+    let name = if typed.is_empty() || scan == 40 { key } else { typed.clone() }
+    let more = if typed.is_empty() { "" } else { ",\"text\":${quote(typed)}" }
+    "\"type\":\"$kind\",\"key\":${quote(name)},\"code\":\"$code\",\"windowsVirtualKeyCode\":$vk,\"modifiers\":${web_mods(mods)},\"autoRepeat\":$again$more"
+}
+
+/// Presses the key that was waiting, with its text if it makes one.
+fn Site.strike(mut s: Site, typed: str) {
+    let .Some((sym, scan, mods, again)) = s.key else { return }
+    s.key = .None
+    s.tell("Input.dispatchKeyEvent", key_params(if typed.is_empty() { "rawKeyDown" } else { "keyDown" }, sym, scan, mods, again, typed))
+}
+
+/// The bytes of a line such as "[7,104,105]" or "V 104,105", as text.
+fn bytes_of(list: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for p in list.split(",") { let n = std.num.parse_u64(p.trim()) ?? 256; if n < 256 { b.push_byte(n.to_u8()) } }
+    b.to_str() ?? ""
+}
+
+/// Does what a line from Afenestra says.
+fn Site.obey(mut s: Site, line: str) {
+    let word = line[0..1]
+    if word != "[" {
+        let rest = if line.len > 2 { line[2..line.len].clone() } else { "" }
+        let n: Vec<f64> = []
+        for p in rest.split(" ") { n.push(std.num.parse_f64(p) ?? 0.0) }
+        match word {
+            "S" => { if n.len() == 2 { s.w = std.f64.clamp(n[0], 1.0, 8192.0).to_u64(); s.h = std.f64.clamp(n[1], 1.0, 8192.0).to_u64(); s.fit() } }
+            "H" => s.hidden = rest == "1"
+            "W" => {
+                if n.len() != 3 { return }
+                let m = n[2].to_u32()
+                let last = s.queue.len()
+                if last > 0 {
+                    if s.queue[last - 1] is .Wheel { x, y, dx, dy, mods } {
+                        if mods == m { s.queue[last - 1] = .Wheel { x, y, dx: dx + n[0], dy: dy + n[1], mods }; return }
+                    }
+                }
+                s.queue.push(.Wheel { x: s.x, y: s.y, dx: n[0], dy: n[1], mods: m })
+            }
+            "G" => { if address_of(rest) is .Some(url) { s.open(url) } }
+            "R" => {
+                if s.loading { s.now("Page.stopLoading", "", .Nothing); s.loading = false }
+                else if s.fell { let url = s.first.clone(); s.fell = false; s.open(url) }
+                else { s.now("Page.reload", "", .Nothing) }
+            }
+            "B" => s.now("Page.getNavigationHistory", "", .Step { by: -1 })
+            "F" => s.now("Page.getNavigationHistory", "", .Step { by: 1 })
+            "C" => {
+                // A field keeps its selection to itself.
+                let js = "(()=>{let e=document.activeElement;while(e&&e.shadowRoot&&e.shadowRoot.activeElement)e=e.shadowRoot.activeElement;try{if(e&&e.type!=='password'&&typeof e.selectionStart==='number'&&e.selectionEnd>e.selectionStart)return e.value.slice(e.selectionStart,e.selectionEnd)}catch{}return String(getSelection())})()"
+                s.queue.push(.Tell { method: "Runtime.evaluate", params: "\"expression\":${quote(js)},\"returnByValue\":true", ask: .Copy })
+                if rest == "x" {
+                    s.tell("Input.dispatchKeyEvent", key_params("rawKeyDown", 0, 76, 0u32, false, ""))
+                    s.tell("Input.dispatchKeyEvent", key_params("keyUp", 0, 76, 0u32, false, ""))
+                }
+            }
+            "V" => { let words = bytes_of(rest); if !words.is_empty() { s.tell("Input.insertText", "\"text\":${quote(words)}") } }
+            _ => {}
+        }
+        return
+    }
+    let inside = line[1..line.len].clone().replace("]", "").clone()
+    let n: Vec<i32> = []
+    for p in inside.split(",") { n.push((std.num.parse_f64(p) ?? 0.0).to_i32()) }
+    if n[0] == 7 { s.strike(bytes_of(if inside.len > 2 { inside[2..inside.len].clone() } else { "" })); return }
+    s.strike("")
+    if n[0] == 1 && n.len() == 5 {
+        s.x = n[1]
+        s.y = n[2]
+        let move_: Do = .Move { x: n[1], y: n[2], mods: n[3].to_u32(), buttons: n[4].to_u32() }
+        let last = s.queue.len()
+        if last > 0 { if s.queue[last - 1] is .Move { .. } { s.queue[last - 1] = move move_; return } }
+        s.queue.push(move move_)
+    } else if (n[0] == 2 || n[0] == 3) && n.len() == 6 {
+        s.x = n[1]
+        s.y = n[2]
+        let bit = web_buttons(1u32 << (std.num.clamp(n[4], 1, 3) - 1).to_u32())
+        let (kind, buttons) = if n[0] == 2 { ("mousePressed", bit) } else { ("mouseReleased", 0u32) }
+        s.tell("Input.dispatchMouseEvent", "\"type\":\"$kind\",\"x\":${n[1]},\"y\":${n[2]},\"button\":\"${button_name(n[4])}\",\"buttons\":$buttons,\"clickCount\":${n[5]},\"modifiers\":${web_mods(n[3].to_u32())}")
+    } else if n[0] == 5 && n.len() == 5 {
+        let (sym, scan, mods) = (n[1], n[2], n[3].to_u32())
+        s.key = .Some((sym, scan, mods, n[4] != 0))
+        if n[4] == 0 { s.down.push((scan, sym)) }
+        if scan == 40 { s.strike("\r") }
+        // Only a plain character waits: its text is in the next line.
+        else if sym < 32 || sym == 127 || (mods & 14u32) != 0u32 { s.strike("") }
+    } else if n[0] == 6 && n.len() == 5 {
+        let sym = 0
+        let keep: Vec<(i32, i32)> = []
+        for (scan, was) in std.mem.replace(mut s.down, []) { if scan == n[2] { sym = was } else { keep.push((scan, was)) } }
+        s.down = move keep
+        s.tell("Input.dispatchKeyEvent", key_params("keyUp", sym, n[2], n[3].to_u32(), false, ""))
+    } else if n[0] == 11 { s.quit = true }
+    else if n[0] == 12 {
+        s.x = -1
+        s.y = -1
+        s.queue.push(.Move { x: -1, y: -1, mods: 0u32, buttons: 0u32 })
+    }
+}
+
+/// Hands the next few things to the page. It gets no more until it has answered, so a slow page
+/// is sent one long wheel turn and not a hundred short ones.
+fn Site.pass(mut s: Site) {
+    if s.session.is_empty() { return }
+    while !s.queue.is_empty() {
+        let busy: u64 = 0
+        for (_, ask) in s.asked { if ask == .Input { busy += 1 } }
+        if busy >= 2 { return }
+        let .Ok(it) = try s.queue.remove(0) else { return }
+        match move it {
+            .Move { x, y, mods, buttons } => s.now("Input.dispatchMouseEvent", "\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y,\"button\":\"none\",\"buttons\":${web_buttons(buttons)},\"modifiers\":${web_mods(mods)}", .Input)
+            .Wheel { x, y, dx, dy, mods } => s.now("Input.dispatchMouseEvent", "\"type\":\"mouseWheel\",\"x\":$x,\"y\":$y,\"deltaX\":$dx,\"deltaY\":$dy,\"modifiers\":${web_mods(mods)}", .Input)
+            .Tell { method, params, ask } => s.now(method, params, ask)
+        }
+    }
+}
+
+fn at(v: std.json.Value, path: [str]) -> std.json.Value {
+    let x = v.clone()
+    for key in path { x = try { x.get(key)? } catch { _ => return .Null } }
+    x
+}
+fn word_at(v: std.json.Value, path: [str]) -> str { at(v, path).as_str() ?? "" }
+fn number_at(v: std.json.Value, path: [str]) -> f64 { at(v, path).as_f64() ?? 0.0 }
+
+/// Only these are opened when a page asks for it.
+fn is_web(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
+
+/// The browser said something small.
+fn Site.hear(mut s: Site, v: std.json.Value, now: u64) needs { std.sys.Fs } {
+    if at(v, ["id"]) is .Number { .. } {
+        let id = number_at(v, ["id"]).to_u64()
+        let ask: Ask = .Nothing
+        let keep: Vec<(u64, Ask)> = []
+        for (i, a) in std.mem.replace(mut s.asked, []) { if i == id { ask = a } else { keep.push((i, a)) } }
+        s.asked = move keep
+        match ask {
+            .Attach => {
+                s.session = word_at(v, ["result", "sessionId"])
+                s.now("Page.enable", "", .Nothing)
+                s.now("Browser.setDownloadBehavior", "\"behavior\":\"deny\"", .Nothing)
+                s.fit()
+                if s.fell { s.say("The page stopped. Reload it to try again.") } else if s.first != "about:blank" { let url = s.first.clone(); s.open(url) }
+            }
+            .Input => s.hot = now + HOT_NS
+            .Shot => s.shooting = false
+            .Open => {
+                let why = word_at(v, ["result", "errorText"])
+                if why.is_empty() { why = word_at(v, ["error", "message"]) }
+                if !why.is_empty() { s.loading = false; s.say("${s.url} could not be opened: ${why.replace("net::ERR_", "").replace("_", " ")}") }
+            }
+            .Step { by } => {
+                let entry = at(v, ["result", "entries"]).at((number_at(v, ["result", "currentIndex"]) + by.to_f64()).to_i64().to_u64()) ?? .Null
+                if entry is .Null || number_at(v, ["result", "currentIndex"]) + by.to_f64() < 0.0 { return }
+                // The browser does not always go back to a page on this computer, but it opens it anew.
+                if word_at(entry, ["url"]).starts_with("file:") { s.open(word_at(entry, ["url"])); return }
+                s.now("Page.navigateToHistoryEntry", "\"entryId\":${number_at(entry, ["id"]).to_u64()}", .Nothing)
+                s.hot = now + HOT_NS
+            }
+            .History => {
+                let i = number_at(v, ["result", "currentIndex"])
+                let before = at(v, ["result", "entries"]).at(0) ?? .Null
+                // The empty page every browser starts with is no place to go back to.
+                s.back = i > 1.0 || i == 1.0 && word_at(before, ["url"]) != "about:blank"
+                s.forward = !((at(v, ["result", "entries"]).at(i.to_u64() + 1) ?? .Null) is .Null)
+            }
+            .Copy => {
+                let words = word_at(v, ["result", "result", "value"])
+                if !words.is_empty() { let _ = try std.sys.Fs.write_atomic(std.path.join(s.dir, CLIP_FILE), std.bytes.of_str(words)) }
+            }
+            .Nothing => {}
+        }
+        return
+    }
+    let p = at(v, ["params"])
+    match word_at(v, ["method"]) {
+        "Target.targetCreated" | "Target.targetInfoChanged" => {
+            let id = word_at(p, ["targetInfo", "targetId"])
+            let url = word_at(p, ["targetInfo", "url"])
+            if word_at(p, ["targetInfo", "type"]) != "page" { return }
+            let opener = word_at(p, ["targetInfo", "openerId"])
+            if s.target.is_empty() && opener.is_empty() {
+                s.target = id.clone()
+                s.now("Target.attachToTarget", "\"targetId\":${quote(id)},\"flatten\":true", .Attach)
+            } else if id == s.target {
+                if !s.loading || !url.is_empty() && url != "about:blank" { s.url = url }
+                s.title = word_at(p, ["targetInfo", "title"])
+                if !s.session.is_empty() { s.now("Page.getNavigationHistory", "", .History) }
+                s.hot = now + HOT_NS
+            } else if opener == s.target && is_web(url) && !s.popped.contains(id) {
+                // There is one page in a tile, so a new window opens in place of the old one.
+                s.popped.push(id.clone())
+                s.now("Target.closeTarget", "\"targetId\":${quote(id)}", .Nothing)
+                s.open(url)
+            }
+        }
+        "Page.frameStartedNavigating" => {
+            if word_at(p, ["frameId"]) == s.target && word_at(p, ["navigationType"]) != "sameDocument" { s.veil = now + VEIL_NS }
+        }
+        "Page.loadEventFired" => s.veil = 0
+        "Page.frameStartedLoading" => { if word_at(p, ["frameId"]) == s.target { s.loading = true }; s.hot = now + HOT_NS }
+        "Page.frameStoppedLoading" => { if word_at(p, ["frameId"]) == s.target { s.loading = false; s.veil = 0 }; s.hot = now + HOT_NS }
+        "Page.javascriptDialogOpening" => {
+            // The page waits for the answer, and only this process can give one.
+            let kind = word_at(p, ["type"])
+            let yes = kind == "alert" || kind == "beforeunload"
+            s.now("Page.handleJavaScriptDialog", "\"accept\":$yes", .Nothing)
+            if kind == "alert" { s.say("The page says: ${word_at(p, ["message"])}") }
+            else if !yes { s.say("The page asked, and was told no: ${word_at(p, ["message"])}") }
+        }
+        "Target.detachedFromTarget" => {
+            if word_at(p, ["sessionId"]) != s.session { return }
+            s.first = s.url.clone()
+            s.fell = true
+            s.loading = false
+            s.target = ""
+            s.session = ""
+            s.veil = 0
+            s.shooting = false
+            s.asked.clear()
+            s.queue.clear()
+            s.now("Target.createTarget", "\"url\":\"about:blank\"", .Nothing)
+        }
+        _ => {}
+    }
+}
+
+fn find(b: [u8], what: str, from: u64, to: u64) -> Option<u64> {
+    let w = std.bytes.of_str(what)
+    let i = from
+    while i + w.len() <= std.num.min(to, b.len) {
+        let same = true
+        for k in 0..w.len() { if b[i + k] != w[k] { same = false; break } }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The picture in an answer: the base64 text between the quotes after "data".
+pub fn picture_in(message: [u8]) -> Option<[u8]> {
+    let start = find(message, "\"data\":\"", 0, 200)? + 8
+    let end = message.len
+    while end > start && message[end - 1] != 34u8 { end -= 1 }
+    // The session's name may follow the picture.
+    let i = start
+    while i < end { if message[i] == 34u8 { end = i; break }; i += 1 }
+    if end > start + 64 { .Some(message[start..end]) } else { .None }
+}
+
+/// Asks for a picture, if anybody would see it.
+fn Site.shoot(mut s: Site, now: u64) {
+    if s.hidden || s.session.is_empty() || s.w == 0 || now < s.veil { return }
+    s.shooting = true
+    s.shot_ns = now
+    s.now("Page.captureScreenshot", "\"format\":\"jpeg\",\"quality\":$QUALITY,\"optimizeForSpeed\":true", .Shot)
+}
+
+/// Puts a new picture where Afenestra looks for it. Tells whether it differs from the one before.
+fn Site.show(mut s: Site, data: [u8]) -> bool needs { std.sys.Fs } {
+    if s.last.len() == data.len && s.last.view_of() == data { return false }
+    s.last.clear()
+    s.last.push_bytes(data)
+    // A picture that cannot be read is left out; the next one comes soon.
+    let _: Option<()> = try {
+        let jpeg = std.enc.base64_decode_vec(data, .Standard)?
+        s.pixels.clear()
+        let (w, h) = image.decode_jpeg_into(jpeg.view_of(), image.Caps {}, image.JpegOptions { conversion: .Scalar }, mut s.pixels)?
+        s.slot = (s.slot + 1) % 3
+        s.count += 1
+        let fd = std.sys.Fs.open(std.path.join(s.dir, "frame-${s.slot}"), .ReadWriteCreate)?
+        let wrote = try std.sys.Fs.write_all(fd, s.pixels.view_of())
+        std.sys.Fs.close(move fd)?
+        wrote?
+        let (pw, ph) = ((w.to_f32() / s.scale + 0.5).to_u64(), (h.to_f32() / s.scale + 0.5).to_u64())
+        std.sys.Fs.write_atomic(std.path.join(s.dir, "now"), std.bytes.of_str("${s.count} ${s.slot} $w $h $pw $ph"))?
+    }
+    true
+}
+
+/// Writes what the address bar shows, when it has changed.
+fn Site.report(mut s: Site) needs { std.sys.Fs } {
+    let flags = "${if s.loading { "l" } else { "" }}${if s.back { "b" } else { "" }}${if s.forward { "f" } else { "" }}"
+    let note = "${s.url.replace("\n", " ")}\n${s.title.replace("\n", " ")}\n$flags\n${s.said}\n${s.words}"
+    if note == s.told { return }
+    s.told = note.clone()
+    let _ = try std.sys.Fs.write_atomic(std.path.join(s.dir, PAGE_FILE), std.bytes.of_str(note))
+}
+
+/// Where the browser is: `BLOOD_BROWSER`, beside afna, or on the PATH.
+fn browser_path() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("BLOOD_BROWSER") is .Some(p) { return if std.sys.Fs.exists(p) ?? false { .Some(p) } else { .None } }
+    let me = try { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } catch { _ => "" }
+    let near = std.path.join(std.path.parent(me) ?? "/", BROWSER)
+    if std.sys.Fs.exists(near) ?? false { return .Some(near) }
+    find_program(BROWSER)
+}
+
+/// The address a command line names. A page on this computer needs its path or its ending.
+fn page_of(word: str) -> Option<str> needs { std.sys.Fs } {
+    let local = word.starts_with("/") || word.starts_with("./") || word.starts_with("../") || word.ends_with(".html") || word.ends_with(".htm")
+    if local {
+        if (try std.sys.Fs.resolve(word)) is .Ok(path) { return .Some("file://${escaped(path, true)}") }
+    }
+    address_of(word)
+}
+
+/// `afna web`: shows a page in the tile until it is closed or Ctrl+C is pressed.
+pub fn run_web(given: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Clock } {
+    let light = given.len > 0 && given[0] == "--light"
+    let words = ""
+    for i in (if light { 1u64 } else { 0u64 })..given.len { words = "$words ${given[i]}" }
+    let owner = std.num.parse_u64(std.sys.Env.var(RAY_OWNER) ?? "") ?? 0
+    if owner < 2 {
+        std.sys.Stdio.eprintln("afna: web works in a shell inside Afenestra. To start one: afna")
+        return 1
+    }
+    let .Some(browser) = browser_path() else {
+        std.sys.Stdio.eprintln("afna: Blood Browser is missing. In the source folder: sh native/get-browser.sh")
+        return 1
+    }
+    let .Some(guest) = claim(WEB_NOTE, "Blood Browser") else { return 1 }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", PIPE.clone(), browser.clone()]
+    let opened = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true
+    })
+    let child = match move opened {
+        .Ok(c) => move c,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("afna: $browser could not be started")
+            let _ = try std.sys.Fs.remove_tree(guest.dir)
+            return 1
+        }
+    }
+    let s = Site {
+        dir: guest.dir.clone(), first: page_of(words.trim()) ?? "about:blank", scale: if light { 1.0 } else { 2.0 }
+        out: std.bytes.Bytes.new(), last: std.bytes.Bytes.new()
+    }
+    s.url = s.first.clone()
+    let code: u8 = 0
+    try { attend_browser(mut s, mut child, owner)? } catch {
+        // Its pipe has ended. When Afenestra or Ctrl+C did that, nobody needs to hear of it.
+        _ => { if !s.quit { std.sys.Stdio.eprintln("afna: Blood Browser ended"); code = 1 } }
+    }
+    child.abort()
+    let _ = try std.sys.Fs.remove_tree(guest.dir)
+    code
+}
+
+fn attend_browser(mut s: Site, mut child: std.sys.IoChild, owner: u64)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let events = std.path.join(s.dir, EVENTS_FILE)
+    let from: u64 = 0
+    let rx = std.bytes.Bytes.with_capacity(CHUNK * 2)
+    let seen: u64 = 0
+    let checked: u64 = 0
+    s.now("Target.setDiscoverTargets", "\"discover\":true", .Nothing)
+    while !s.quit {
+        let now = std.sys.Clock.now()
+        if now - checked > 1_000_000_000 {
+            checked = now
+            let there = try { std.sys.Process.kill(owner, 0)?; true } catch { _ => false }
+            if !there { return }
+        }
+        for line in hear(events, mut from)? { s.obey(line); s.hot = now + HOT_NS }
+        s.pass()
+        let gap = if now < s.hot { SHOT_NS } else if now - s.hot < ASLEEP_NS { CALM_NS } else { CALM_NS * 2 }
+        if !s.shooting && now - s.shot_ns >= gap { s.shoot(now) }
+        s.report()
+        if s.out.len() > 0 {
+            child.write_all(s.out.view_of())?
+            s.out.clear()
+        }
+        let wait: u64 = if now < s.hot { 4_000_000 } else { 12_000_000 }
+        let got = try { child.read_stdout_within(mut rx, wait)? } catch { e => if e.kind == .TimedOut { continue } else { fail e } }
+        if got == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: BROWSER.clone() } }
+        // Messages end with a zero. The rest of an unfinished one was looked through before.
+        let start: u64 = 0
+        let i = seen
+        while i < rx.len() {
+            if rx.view_of()[i] == 0u8 {
+                let message = rx.view_range(start, i)
+                let picture: Option<[u8]> = if message.len > 4096 { picture_in(message) } else { .None }
+                if picture is .Some(data) {
+                    // Only pictures come this way, and one at a time.
+                    s.shooting = false
+                    let keep: Vec<(u64, Ask)> = []
+                    for (id, ask) in s.asked { if ask != .Shot { keep.push((id, ask)) } }
+                    s.asked = move keep
+                    // While something moves, the browser draws the next one during this one's decoding.
+                    let t = std.sys.Clock.now()
+                    if t < s.hot {
+                        s.pass()
+                        s.shoot(t)
+                        child.write_all(s.out.view_of())?
+                        s.out.clear()
+                    }
+                    if s.show(data) { s.hot = std.num.max(s.hot, t + HOT_NS / 2) }
+                } else {
+                    let v = std.json.Value.parse(rx.to_str_range(start, i)?) ?? .Null
+                    s.hear(v, std.sys.Clock.now())
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        rx.consume(start)
+        seen = rx.len()
+    }
+}
