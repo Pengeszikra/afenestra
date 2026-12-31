@@ -38,3 +38,21 @@ test('native arguments and nonzero exit codes survive the launcher', () => {
   assert.equal(result.stdout.trim(),'a b.3draft');
   assert.equal(result.status,7);
 });
+
+import {nextVersion, plan} from '../scripts/version.mjs';
+
+test('calendar releases increment locally and reset on a new day or year', () => {
+  const dec31 = new Date(2026, 11, 31);
+  assert.equal(nextVersion('26.12.31001', dec31), '26.12.31002');
+  assert.equal(nextVersion('26.12.30999', dec31), '26.12.31001');
+  assert.equal(nextVersion('26.12.31002', new Date(2027, 0, 1)), '27.1.1001');
+  assert.throws(() => nextVersion('26.12.31999', dec31), /999/);
+  assert.throws(() => nextVersion('27.1.1001', dec31), /backwards/);
+});
+
+test('one bump updates all six project versions including the Cargo lock entry', () => {
+  const next = '99.12.31999';
+  const changes = plan(version, next);
+  assert.ok(changes.length >= 6);
+  for (const {path, after} of changes) assert.ok(after.includes('"' + next + '"'), path);
+});

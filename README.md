@@ -153,18 +153,29 @@ joints and animations. Of the saved view it uses only the camera and the backgro
 
 Blood sources live in `src/`, optional native helpers in `native/`, the npm launcher in `npm/` and the Rust binary in `rust/`. The npm module also exports frozen project metadata and `afenestra/logo.svg`.
 
-Use the same calendar version in `package.blood`, `src/main.blood`, `package.json`, `npm/index.js` and `Cargo.toml`. For example, the first build on December 31, 2026 is `26.12.31001`. Refresh and commit `Cargo.lock` with the release.
+Run from a clean `main` checkout with npm publish access. Preview the next version without writing files or contacting either registry.
+
+```sh
+npm run release -- --dry-run
+```
+
+The version uses the local date and a three-digit daily counter. For example, `26.12.31001` becomes `26.12.31002` on the same day and `27.1.1001` on January 1, 2027.
 
 ```sh
 blood pkg fetch
 blood test
-npm test
 cargo test --locked
-npm publish --access=public --dry-run
-cargo publish --dry-run --locked
+npm run release
 ```
 
-After reviewing both packages, a maintainer signed in to the respective registries can run `npm publish --access=public` and `cargo publish --locked` from the same clean checkout. Each registry publishes independently.
+The release script pulls with fast-forward only, runs npm tests, updates the shared version in the npm, Blood and Rust sources and lockfiles, then publishes **only to npm**. It commits and pushes the version to `origin/main` after publication. If publishing fails, it restores the local versions. If Git fails after publication, finish the commit or push manually.
+
+To publish the same version on crates.io, use the resulting clean checkout.
+
+```sh
+cargo publish --dry-run --locked
+cargo publish --locked
+```
 
 Adapted from [3Draft Nexus](https://github.com/Pengeszikra/3draft-nexus/tree/9c2b1d841dd3839d732b82483d68a4ae8d3bb725), which builds on [mesh3ll](https://github.com/Pengeszikra/mesh3ll). The original Nexus artwork remains in `assets/3draft-nexus.svg`.
 
