@@ -1,6 +1,6 @@
 namespace afna
 
-pub const VERSION: str = "27.1.1001"
+pub const VERSION: str = "27.1.1002"
 
 const USAGE: str = """
 Afenestra: a terminal with tiles, where a tile can also show a 3D scene or a program.
