@@ -37,6 +37,19 @@ blood build afna.main --release -o build/afna
 
 For the npm launcher use Node.js 22+. Run `npm install -g .` from the checkout or install the published package. On first launch it fetches locked Blood dependencies and compiles locally into `~/.cache/afenestra/<platform>-<arch>/<version>/build`. No compiler runs during npm installation. To reuse a local build and its optional helpers, set `export AFNA_BIN="$PWD/build/afna"` in the checkout. Both launchers accept this path to a **native** executable. Leave it unset when using the default npm build.
 
+### As a macOS app
+
+```sh
+afna install-app
+```
+
+This puts `Afenestra.app` into `~/Applications`, so it starts from Spotlight, the Finder or the Dock, without another
+terminal. The app is a copy of the program `afna` starts, with `blood-browser` and `afna-guest.dylib` when they are
+beside it. It is built and signed on your Mac, for your Mac: run the command again after an update.
+
+Scenes open in the Bloo3D-Ray checkout beside Afenestra's. For one elsewhere:
+`BLOO3D_RAY=~/code/bloo3D-ray afna install-app`. The app finds `node` through your login shell.
+
 ## Using afna
 
 ```sh

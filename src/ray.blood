@@ -58,11 +58,43 @@ pub fn Ray.none() -> Ray { Ray { out: std.bytes.Bytes.new() } }
 pub fn Ray.on(r: Ray) -> bool { r.pid != 0u32 }
 pub fn Ray.shows(r: Ray) -> bool { r.pid != 0u32 && r.seen is .Some(_) }
 
-/// Where Bloo3D-Ray is: `BLOO3D_RAY`, or the checkout beside this one.
+/// The PATH in what `env` prints, or nothing. What a shell says before it does not matter.
+fn path_in(printed: str) -> str {
+    let found = ""
+    for line in printed.split("\n") { if line.starts_with("PATH=") { found = line[5..line.len].clone() } }
+    found
+}
+
+/// The PATH to start tools with, and node on it. An app that the Finder starts gets a bare PATH, so then the
+/// user's shell is asked for the one it makes.
+fn node_path() -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let mine = std.sys.Env.var("PATH") ?? ""
+    if find_along("node", mine) is .Some(node) { return .Some((node, mine)) }
+    let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    if shell_args(shell).is_empty() { return .None }
+    let cmd = std.sys.command(shell)
+    cmd.args = ["-l", "-i", "-c", "/usr/bin/env"]
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let theirs = path_in(try { std.sys.Process.run(cmd)?.stdout } catch { _ => "" })
+    if find_along("node", theirs) is .Some(node) { .Some((node, theirs)) } else { .None }
+}
+
+/// The note `afna install-app` leaves in Afenestra.app about where Bloo3D-Ray is, for the program at `me`.
+fn ray_note(me: str) -> Option<str> {
+    if !me.contains(".app/Contents/MacOS/") { return .None }
+    let contents = std.path.parent(std.path.parent(me) ?? "/") ?? "/"
+    .Some(std.path.join(contents, "Resources/bloo3d-ray"))
+}
+
+/// Where Bloo3D-Ray is: `BLOO3D_RAY`, the place the app was told, or the checkout beside this one.
 fn ray_home() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let places: Vec<str> = []
     if std.sys.Env.var("BLOO3D_RAY") is .Some(p) { places.push(p) } else {
         let me = try { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } catch { _ => return .None }
+        if ray_note(me) is .Some(note) {
+            let told = (try { std.sys.Fs.read_text(note)? } catch { _ => "" }).trim()
+            if !told.is_empty() { places.push(told.clone()) }
+        }
         // From build/afna up to the folder the checkouts are in.
         let up = me
         for _ in 0..3u64 { up = std.path.parent(up) ?? "/" }
@@ -79,12 +111,14 @@ fn ray_home() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
 /// Starts the editor with a hidden window of `w` by `h` points.
 fn Ray.start(home: str, scene: str, dir: str, w: u64, h: u64) -> Ray needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let me = std.sys.Process.self_path()?
+    let .Some((node, path)) = node_path() else { fail std.sys.IoError { kind: .NotFound, path: "node" } }
     std.sys.Fs.create_dir_mode(dir, 448u32)?
     std.sys.Fs.write_atomic(std.path.join(dir, EVENTS_FILE), std.bytes.of_str(""))?
     let ours = [
         ("BLOO3D_BINARY", me), ("BLOO3D_HIDDEN", "1"), ("BLOO3D_SIZE", "${w}x${h}"),
         // The hidden window needs no icon in the Dock and must not take the keyboard.
         ("SDL_MAC_BACKGROUND_APP", "1"),
+        ("PATH", path),
         (RAY_DIR.clone(), dir.clone()), (RAY_HOME.clone(), home.clone()), (RAY_OWNER.clone(), "${std.sys.Process.pid()}"),
     ]
     let env: Vec<str> = []
@@ -94,7 +128,7 @@ fn Ray.start(home: str, scene: str, dir: str, w: u64, h: u64) -> Ray needs { std
         if new { env.push("$k=$v") }
     }
     for (k, v) in ours { env.push("$k=$v") }
-    let cmd = std.sys.command("node")
+    let cmd = std.sys.command(node)
     cmd.args = [std.path.join(home, "editor/native.mjs")]
     if !scene.is_empty() { cmd.args.push(scene.clone()) }
     cmd.env = .Some(move env)

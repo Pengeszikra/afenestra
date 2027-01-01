@@ -56,3 +56,46 @@ test('one bump updates all six project versions including the Cargo lock entry',
   assert.ok(changes.length >= 6);
   for (const {path, after} of changes) assert.ok(after.includes('"' + next + '"'), path);
 });
+
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {BUNDLE_ID, findRay, makeApp} from './app.js';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+
+test('Bloo3D-Ray is where BLOO3D_RAY says, or beside the checkout', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'afna-ray-'));
+  try {
+    const ray = join(folder, 'bloo3D-ray');
+    assert.equal(findRay(join(folder, 'afenestra'), {}), '');
+    mkdirSync(join(ray, 'editor'), {recursive: true});
+    writeFileSync(join(ray, 'editor/native.mjs'), '');
+    writeFileSync(join(ray, 'bloo3d-ray'), '');
+    assert.match(findRay(join(folder, 'afenestra'), {}), /bloo3D-ray$/);
+    assert.match(findRay('/nowhere/afenestra', {BLOO3D_RAY: ray}), /bloo3D-ray$/);
+    assert.equal(findRay(join(folder, 'afenestra'), {BLOO3D_RAY: '/nowhere'}), '');
+  } finally { rmSync(folder, {recursive: true, force: true}); }
+});
+
+test('install-app makes a signed app, replaces its own and nothing else', {skip: process.platform !== 'darwin'}, () => {
+  const folder = mkdtempSync(join(tmpdir(), 'afna-app-'));
+  try {
+    const make = ray => makeApp({native: '/usr/bin/true', root, folder, ray});
+    const app = make('/some/bloo3D-ray');
+    const inside = path => join(app, 'Contents', path);
+    assert.equal(readFileSync(inside('Resources/bloo3d-ray'), 'utf8'), '/some/bloo3D-ray\n');
+    const plist = JSON.parse(spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', inside('Info.plist')], {encoding: 'utf8'}).stdout);
+    assert.equal(plist.CFBundleIdentifier, BUNDLE_ID);
+    assert.equal(plist.CFBundleShortVersionString, version);
+    assert.ok(existsSync(inside('MacOS/' + plist.CFBundleExecutable)));
+    assert.ok(existsSync(inside('Resources/' + plist.CFBundleIconFile + '.icns')));
+    assert.equal(spawnSync('/usr/bin/codesign', ['--verify', '--strict', app]).status, 0);
+    make('');
+    assert.ok(!existsSync(inside('Resources/bloo3d-ray')));
+    assert.deepEqual(readdirSync(folder), ['Afenestra.app']);
+    writeFileSync(inside('Info.plist'), 'another app');
+    assert.throws(() => make(''), /something else/);
+    assert.equal(readFileSync(inside('Info.plist'), 'utf8'), 'another app');
+  } finally { rmSync(folder, {recursive: true, force: true}); }
+});

@@ -81,7 +81,11 @@ needs { std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc } fails { std.sys.
     let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
     let args: Vec<str> = ["-c", START.clone(), shell.clone()]
     for a in shell_args(shell) { args.push(a.clone()) }
-    let env = [("TERM_PROGRAM", "afna"), ("TERM_PROGRAM_VERSION", VERSION.clone()), (MAILBOX.clone(), mailbox.clone()), (RAY_OWNER.clone(), "${std.sys.Process.pid()}")]
+    let env: Vec<(str, str)> = [("TERM_PROGRAM", "afna"), ("TERM_PROGRAM_VERSION", VERSION.clone()), (MAILBOX.clone(), mailbox.clone()), (RAY_OWNER.clone(), "${std.sys.Process.pid()}")]
+    // The Finder starts programs without a language, and then a shell takes accented letters for bytes.
+    if std.os.target() is .MacOs && std.sys.Env.var("LANG") is .None && std.sys.Env.var("LC_ALL") is .None && std.sys.Env.var("LC_CTYPE") is .None {
+        env.push(("LC_CTYPE", "UTF-8"))
+    }
     ui.terminal.LocalSession.spawn_with_env("/bin/sh", args, cwd, size, env)?
 }
 

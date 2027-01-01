@@ -410,3 +410,9 @@ test "a web page asks for a tile like a program" {
     assert said.contains("[7,64]") && said.contains("V 197,145,97")
     assert want_of(108, 1u32) == .Some(.Address) && want_of(108, 0u32) is .None && want_of(91, 1u32) == .Some(.Back)
 }
+
+test "the app finds its note and the PATH of the user's shell" {
+    assert ray_note("/Users/a/Applications/Afenestra.app/Contents/MacOS/afna") == .Some("/Users/a/Applications/Afenestra.app/Contents/Resources/bloo3d-ray")
+    assert ray_note("/Users/a/afenestra/build/afna") is .None
+    assert path_in("Welcome!\nHOME=/a\nPATH=/n/bin:/bin\nX=PATH=/no\n") == "/n/bin:/bin" && path_in("") == ""
+}

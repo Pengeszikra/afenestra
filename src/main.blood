@@ -16,13 +16,14 @@ Afenestra: a terminal with tiles, where a tile can also show a 3D scene or a pro
 In a shell inside Afenestra the last three use that shell's tile, and the terminal is back when they end.
 Elsewhere they open a window. "afna open SCENE" and "afna run PROGRAM" say which one you mean.
 
+  afna install-app              (npm, macOS) put Afenestra.app into ~/Applications
   afna --version | --help
 
   --view                        show scenes in the built-in viewer, without the editor
   --run COMMAND                 type a command into the shell at the start
   --screenshot OUT.png          draw one picture without a window, and quit
 
-The editor is the bloo3D-ray checkout beside this one, or the one BLOO3D_RAY names. Without it, or
+The editor is the bloo3D-ray checkout beside this one, or the one BLOO3D_RAY names (also for install-app). Without it, or
 with --view, a viewer shows the scene and reads it again whenever its file changes.
 
 Keys on macOS (elsewhere)

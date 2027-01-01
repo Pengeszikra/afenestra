@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { version } from './index.js';
+import { installApp } from './app.js';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
@@ -23,11 +24,13 @@ function run(command, argv, cwd) {
 
 function main() {
   if (args[0] === '--version') { console.log('afna', version); return 0; }
+  // The app is made of the program that afna would start.
+  const start = args[0] === 'install-app' ? native => installApp(native, root) : native => run(native, args);
   const native = process.env.AFNA_BIN || join(root, 'build', 'afna');
-  if (process.env.AFNA_BIN || existsSync(native)) return run(native, args);
+  if (process.env.AFNA_BIN || existsSync(native)) return start(native);
   if (!existsSync(target)) {
     if (args[0] === '--help') {
-      console.log('Afenestra — afna [--view] [SCENE.3draft] | run PROGRAM | web URL\nFirst launch builds with Blood 0.0.25. Set AFNA_BIN to use an existing build.');
+      console.log('Afenestra — afna [--view] [SCENE.3draft] | run PROGRAM | web URL | install-app\nFirst launch builds with Blood 0.0.25. Set AFNA_BIN to use an existing build.');
       return 0;
     }
     mkdirSync(cache, {recursive:true, mode:0o700});
@@ -42,6 +45,6 @@ function main() {
       if (!existsSync(target)) renameSync(tmp, dirname(dirname(target)));
     } finally { rmSync(tmp,{recursive:true,force:true}); }
   }
-  return run(target,args);
+  return start(target);
 }
 process.exitCode = main();

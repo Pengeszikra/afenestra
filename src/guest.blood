@@ -101,7 +101,12 @@ fn Ray.place(mut r: Ray, mut f: Face3) {
 /// The file a command name stands for, as a shell finds it.
 fn find_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if name.contains("/") { return if std.sys.Fs.exists(name) ?? false { .Some(name.clone()) } else { .None } }
-    for d in (std.sys.Env.var("PATH") ?? "").split(":") {
+    find_along(name, std.sys.Env.var("PATH") ?? "")
+}
+
+/// The same along a given PATH.
+fn find_along(name: str, folders: str) -> Option<str> needs { std.sys.Fs } {
+    for d in folders.split(":") {
         let path = std.path.join(d, name)
         if !d.is_empty() && (std.sys.Fs.exists(path) ?? false) { return .Some(path) }
     }
