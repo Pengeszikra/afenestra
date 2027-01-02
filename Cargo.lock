@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "afenestra"
-version = "27.1.2004"
+version = "27.1.2005"
 dependencies = [
  "crossterm",
  "portable-pty",
