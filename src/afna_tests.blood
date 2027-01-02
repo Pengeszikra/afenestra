@@ -416,3 +416,71 @@ test "the app finds its note and the PATH of the user's shell" {
     assert ray_note("/Users/a/afenestra/build/afna") is .None
     assert path_in("Welcome!\nHOME=/a\nPATH=/n/bin:/bin\nX=PATH=/no\n") == "/n/bin:/bin" && path_in("") == ""
 }
+
+/// A picture of one colour with a spot of another in it.
+fn spotted(w: u64, h: u64, spot: Patch, colour: u32) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let c = if x >= spot.x && x < spot.x + spot.w && y >= spot.y && y < spot.y + spot.h { colour } else { 0xff15110fu32 }
+            for i in 0..4u32 { px.push((c >> (i * 8) & 255).to_u8()) }
+        }
+    }
+    px
+}
+
+test "a GIF plays back what was put in, and holds only what changed" {
+    let (w, h) = (40u64, 24u64)
+    let whole = Patch { x: 0, y: 0, w, h }
+    let one = spotted(w, h, Patch { x: 3, y: 4, w: 5, h: 6 }, 0xff0000ccu32)
+    let two = spotted(w, h, Patch { x: 30, y: 20, w: 10, h: 4 }, 0xffe5f6ffu32)
+    assert changed(one, one, w, h) is .None
+    let p = changed(one, two, w, h) ?? whole
+    assert p == (Patch { x: 3, y: 4, w: 37, h: 20 })
+    let film = gif_head(w, h)
+    film.push_bytes(gif_frame(one, w, whole, 50) ?? [])
+    film.push_bytes(gif_frame(two, w, p, 7) ?? [])
+    film.push(0x3b)
+    let r = image.gif_open(film, image.Caps.default())?
+    assert image.gif_next(film, mut r)? is .Some(_)
+    assert r.frame().pixels == one
+    assert image.gif_next(film, mut r)? is .Some(_)
+    assert r.frame().pixels == two
+    assert image.gif_next(film, mut r)? is .None
+}
+
+test "too many colours become 256, and plain areas keep theirs" {
+    let px: Vec<u8> = []
+    for y in 0..64u64 { for x in 0..64u64 { for c in [(x * 4).to_u8(), (y * 4).to_u8(), ((x + y) * 2).to_u8(), 255u8] { px.push(c) } } }
+    for _ in 0..999u64 { for c in [15u8, 17u8, 21u8, 255u8] { px.push(c) } }
+    let was = px.clone()
+    fewer_colours(mut px)
+    let seen: Vec<u32> = []
+    let worst: i64 = 0
+    for i in 0..px.len() / 4 {
+        let c = std.bytes.load_u32_le(px, i * 4)
+        if !seen.contains(c) { seen.push(c) }
+        for k in 0..3u64 { let off = px[i * 4 + k].to_i64() - was[i * 4 + k].to_i64(); worst = std.num.max(worst, std.num.max(off, 0 - off)) }
+    }
+    assert seen.len() <= 256 && worst < 64
+    assert px[px.len() - 4..px.len()] == [15u8, 17u8, 21u8, 255u8]
+}
+
+test "a recording is made smaller by means, and what it lacks is black" {
+    // BGRA, 4 by 2.
+    let raw: [u8; 32] = [0, 0, 100, 255, 0, 0, 200, 255, 9, 9, 9, 255, 9, 9, 9, 255, 0, 0, 100, 255, 0, 0, 200, 255, 9, 9, 9, 255, 9, 9, 9, 255]
+    let out = shrunk(raw, 4, Patch { x: 0, y: 0, w: 4, h: 2 }, 2, 3, 1)
+    assert out == [150u8, 0u8, 0u8, 255u8, 9u8, 9u8, 9u8, 255u8, 0u8, 0u8, 0u8, 255u8]
+}
+
+fn wish(args: [str]) -> Option<Wish> { try { .Some(Wish.parse(args)?) } catch { _ => .None } }
+
+test "what afna record understands" {
+    assert wish(["gif"]) == .Some(Wish {}) && wish(["movie", "--tile"]) == .Some(Wish { movie: true, one: true })
+    assert wish(["a b.mp4"]) == .Some(Wish { movie: true, file: "a b.mp4" }) && wish(["stop"]) == .Some(Wish { stop: true })
+    assert wish([]) is .None && wish(["x.avi"]) is .None && wish(["gif", "movie"]) is .None && wish(["--what"]) is .None
+    for w in [Wish { movie: true, one: true, file: "/a b.mp4" }, Wish { stop: true }, Wish {}] { assert Wish.read(w.note()) == .Some(w.clone()) }
+    assert Wish.read("/a/scene.3draft") is .None
+    assert act_of(103, 3u32, true) == .Some(.Record { movie: false }) && act_of(82, 3u32, false) == .Some(.Record { movie: true })
+    assert act_of(114, 1u32, true) is .None
+}

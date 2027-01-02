@@ -73,10 +73,34 @@ Anywhere else they open a new window. `afna open SCENE`, `afna run PROGRAM` and 
 | Cmd+1 to Cmd+9 | Ctrl+Shift+1 to 9 | go to a tile by its number |
 | Shift+Cmd+Enter | Ctrl+Shift+Enter | fill the window with the tile, and back |
 | Cmd+J | Ctrl+Shift+J | the terminal behind a scene or a program, and back |
+| Shift+Cmd+G | Ctrl+Shift+G | record the terminals as an animated GIF, and stop |
+| Shift+Cmd+R | Ctrl+Shift+R | record the window as a movie, and stop |
 | Cmd+. | Ctrl+Shift+. | send Ctrl+C to the tile's shell, which ends a program |
 
 Drag the line between two tiles to resize them. A new tile starts in the folder of the one it came from, and
 `exit` closes a tile. Closing one where something still runs asks first. The original desktop workflow was tested on macOS.
+
+### Recording
+
+Shift+Cmd+G starts an animated GIF and Shift+Cmd+R a movie; either of them ends it. The title bar shows that it runs,
+and afterwards where the file is: in `~/Movies`, or in the home folder if there is none. From a shell in a tile:
+
+```sh
+afna record gif            # the whole window, all its tiles
+afna record movie --tile   # only this tile
+afna record demo.mp4       # a file of your own: .gif or .mp4
+afna record stop
+```
+
+- **GIF:** for terminals. It has one pixel a point, up to 12 pictures a second and 256 colours in each, and only what
+  changed is stored, so it stays small. If other tiles show a program, a scene or a web page, only the tile with the
+  keyboard is recorded; such a tile itself needs a movie.
+- **Movie:** everything a tile can show, in full resolution and up to 30 pictures a second, as an `.mp4` (H.264; HEVC for
+  very large windows) that QuickTime and browsers play. It has no sound, and works only on macOS so far.
+
+Afenestra records its own drawing, so macOS asks for no permission, and neither the title bar nor other windows get into
+it. Anything a terminal shows does, passwords and addresses included: look at a recording before you share it. The size
+stays as it was at the start: when the window grows, the rest is cut off. Closing the window or the recorded tile saves it.
 
 ### The editor
 

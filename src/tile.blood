@@ -37,6 +37,8 @@ pub struct Tile {
     held: bool = false
     /// What the web page last said about itself.
     page: str = ""
+    /// What `afna record` in its shell asks for.
+    wish: Option<Wish> = .None
     /// When it last refused to close.
     warned: u64 = 0
 }
@@ -220,7 +222,7 @@ fn Tile.look_around(mut t: Tile, wide: u64, high: u64, now_ns: u64) needs { std.
             if t.rest.on() { t.rest.stop() }
             t.rest = Ray.guest(g, now_ns)
             t.page = ""
-        } else if !note.is_empty() { t.open(note, wide, high) }
+        } else if Wish.read(note) is .Some(w) { t.wish = .Some(w) } else if !note.is_empty() { t.open(note, wide, high) }
     }
     if !t.viewing || t.s.path.is_empty() { return }
     let now = stamp_of(t.s.path)

@@ -186,7 +186,7 @@ pub fn Plan.beside(p: Plan, id: u64, way: Way) -> Option<u64> {
 
 /// What a window shortcut does.
 @derive(Copy, Eq, Show)
-pub enum Act { Split { axis: Axis }, Close, Turn { back: bool }, Go { way: Way }, Nth { n: u64 }, Zoom, Flip, Interrupt, Page { what: Want } }
+pub enum Act { Split { axis: Axis }, Close, Turn { back: bool }, Go { way: Way }, Nth { n: u64 }, Zoom, Flip, Interrupt, Record { movie: bool }, Page { what: Want } }
 
 /// Shortcuts of a tile with a web page.
 @derive(Copy, Eq, Show)
@@ -215,6 +215,7 @@ pub fn act_of(code: i32, mods: u32, mac: bool) -> Option<Act> {
     }
     if held != 1u32 && held != 3u32 { return .None }
     if c == ui.engine.HOST_KEY_ENTER { return if mac || held == 3u32 { .Some(.Zoom) } else { .None } }
+    if held == 3u32 && (c == 103 || c == 114) { return .Some(.Record { movie: c == 114 }) }
     if mac && held == 3u32 { return if c == 100 { .Some(.Split { axis: .Down }) } else { .None } }
     if !mac && held == 1u32 { return .None }
     if mac && c == 100 || !mac && c == 111 { return .Some(.Split { axis: .Right }) }

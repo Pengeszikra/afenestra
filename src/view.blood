@@ -82,9 +82,9 @@ fn draw_tile(f: Face3, focus: bool, mut v: ui.View<u8>) {
 pub fn draw(b: Board, mut v: ui.View<u8>) {
     v.stack("window", sized(Area { x: 0.0, y: 0.0, w: b.w, h: b.h })) { mut v =>
         if b.top > 0.0 {
-            let st = v.style(ui.Style { color: .Some(QUIET), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+            let st = v.style(ui.Style { color: .Some(if b.recording.is_empty() { QUIET } else { ALARM }), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
             v.row("title", ui.Box { w: .Fixed { pt: b.w }, h: .Fixed { pt: b.top }, align: .Center, justify: .Center }) { mut v =>
-                v.text("name", b.title, st)
+                v.text("name", if b.recording.is_empty() { b.title } else { b.recording }, st)
             }
         }
         for t in b.tiles {

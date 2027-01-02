@@ -1,0 +1,123 @@
+/// Animated GIFs of the terminal. `image` can write one picture as a GIF; here its parts are put together
+/// again as a film, in which every frame holds only the part that changed, with colours of its own.
+namespace afna
+
+/// The start of a film that goes round for ever.
+pub fn gif_head(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str("GIF89a"))
+    push_word(mut out, w)
+    push_word(mut out, h)
+    for c in [0x70u8, 0u8, 0u8, 0x21u8, 0xffu8, 11u8] { out.push(c) }
+    out.push_bytes(std.bytes.of_str("NETSCAPE2.0"))
+    for c in [3u8, 1u8, 0u8, 0u8, 0u8] { out.push(c) }
+    out
+}
+
+fn push_word(mut out: Vec<u8>, n: u64) {
+    out.push((n & 255).to_u8())
+    out.push((n >> 8 & 255).to_u8())
+}
+
+/// A rectangle in pixels.
+@derive(Copy, Eq, Show)
+pub struct Patch { x: u64, y: u64, w: u64, h: u64 }
+
+/// The smallest patch that holds every difference between two pictures of RGBA, `w` pixels wide.
+pub fn changed(was: [u8], now: [u8], w: u64, h: u64) -> Option<Patch> {
+    let row = w * 4
+    let top: u64 = 0
+    while top < h && was[top * row..(top + 1) * row] == now[top * row..(top + 1) * row] { top += 1 }
+    if top == h { return .None }
+    let end = h
+    while was[(end - 1) * row..end * row] == now[(end - 1) * row..end * row] { end -= 1 }
+    let (left, right) = (w, 0u64)
+    for y in top..end {
+        let at = y * row
+        let x: u64 = 0
+        while x < left && std.bytes.load_u32_le(was, at + x * 4) == std.bytes.load_u32_le(now, at + x * 4) { x += 1 }
+        left = x
+        x = w
+        while x > right && std.bytes.load_u32_le(was, at + x * 4 - 4) == std.bytes.load_u32_le(now, at + x * 4 - 4) { x -= 1 }
+        right = x
+    }
+    .Some(Patch { x: left, y: top, w: right - left, h: end - top })
+}
+
+fn cut_out(px: [u8], w: u64, p: Patch) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(p.w * p.h * 4)
+    for y in p.y..p.y + p.h { out.push_bytes(px[(y * w + p.x) * 4..(y * w + p.x + p.w) * 4]) }
+    out
+}
+
+/// The cell of a colour when each channel has 32 steps.
+fn cell(r: u8, g: u8, b: u8) -> u64 { (r >> 3).to_u64() << 10 | (g >> 3).to_u64() << 5 | (b >> 3).to_u64() }
+
+/// Leaves at most 256 colours and gives every pixel the nearest. Plain areas keep their exact colour, because the
+/// commonest colour of a cell stands for it.
+pub fn fewer_colours(mut px: Vec<u8>) {
+    let n = px.len() / 4
+    let count: Vec<u32> = Vec.filled(32768, 0u32)
+    let face: Vec<u32> = Vec.filled(32768, 0u32)
+    let votes: Vec<u32> = Vec.filled(32768, 0u32)
+    for i in 0..n {
+        let c = cell(px[i * 4], px[i * 4 + 1], px[i * 4 + 2])
+        let colour = std.bytes.load_u32_le(px, i * 4)
+        count[c] += 1
+        if votes[c] == 0 { face[c] = colour; votes[c] = 1 } else if face[c] == colour { votes[c] += 1 } else { votes[c] -= 1 }
+    }
+    let order: Vec<u64> = []
+    for c in 0..32768u64 { if count[c] > 0 { order.push((0xffff_ffffu64 - count[c].to_u64()) << 16 | c) } }
+    order.sort()
+    for k in 0..order.len() { order[k] = order[k] & 0xffff }
+    // Half of the colours are the commonest. Each of the others is the one that was served worst so far, so that a
+    // small thing in a colour of its own keeps it.
+    let far: Vec<i64> = Vec.filled(order.len(), 0xffff_ffffi64)
+    for turn in 0..std.num.min(order.len(), 256) {
+        let pick = turn
+        if turn >= 128 { for k in 0..order.len() { if far[k] > far[pick] { pick = k } } }
+        if far[pick] == 0 { continue }
+        let (r, g, b) = channels(face[order[pick]])
+        for k in 0..order.len() {
+            let (r2, g2, b2) = channels(face[order[k]])
+            // The eye is keenest on green.
+            let d = 3 * (r - r2) * (r - r2) + 6 * (g - g2) * (g - g2) + (b - b2) * (b - b2)
+            if d < far[k] { far[k] = d; votes[order[k]] = face[order[pick]] }
+        }
+    }
+    for i in 0..n {
+        let colour = votes[cell(px[i * 4], px[i * 4 + 1], px[i * 4 + 2])]
+        px[i * 4] = (colour & 255).to_u8()
+        px[i * 4 + 1] = (colour >> 8 & 255).to_u8()
+        px[i * 4 + 2] = (colour >> 16 & 255).to_u8()
+    }
+}
+
+fn channels(colour: u32) -> (i64, i64, i64) {
+    ((colour & 255).to_i64(), (colour >> 8 & 255).to_i64(), (colour >> 16 & 255).to_i64())
+}
+
+/// One frame: the patch `p` of a picture, shown for `hundredths` of a second over what was there.
+pub fn gif_frame(px: [u8], w: u64, p: Patch, hundredths: u64) -> Option<Vec<u8>> {
+    let part = image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: cut_out(px, w, p) }
+    let single = match try image.gif_encode(part) {
+        .Ok(all) => all
+        .Err(_) => {
+            fewer_colours(mut part.pixels)
+            try { image.gif_encode(part)? } catch { _ => return .None }
+        }
+    }
+    // Its head of 13 bytes says how many colours follow, then come the picture's own head of 10, and its data.
+    let bits = (single[10] & 7).to_u64()
+    let table = 3 * (2u64 << bits)
+    if single.len() < 13 + table + 11 || single[13 + table] != 0x2c { return .None }
+    let out: Vec<u8> = Vec.with_capacity_u8(single.len() + 16)
+    for c in [0x21u8, 0xf9u8, 4u8, 4u8] { out.push(c) }
+    push_word(mut out, std.num.min(hundredths, 65535))
+    for c in [0u8, 0u8, 0x2cu8] { out.push(c) }
+    for n in [p.x, p.y, p.w, p.h] { push_word(mut out, n) }
+    out.push(0x80u8 | (single[10] & 7))
+    out.push_bytes(single[13..13 + table])
+    out.push_bytes(single[13 + table + 10..single.len() - 1])
+    .Some(out)
+}

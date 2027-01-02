@@ -41,7 +41,7 @@ function main() {
     mkdirSync(cache, {recursive:true, mode:0o700});
     const tmp = mkdtempSync(join(cache, 'build-'));
     try {
-      for (const path of ['src','package.blood','package.lock']) cpSync(join(root,path),join(tmp,path),{recursive:true});
+      for (const path of ['src','native','package.blood','package.lock']) cpSync(join(root,path),join(tmp,path),{recursive:true});
       mkdirSync(join(tmp,'build'));
       for (const step of [['pkg','fetch'],['build','afna.main','--release','-o','build/afna']]) {
         const status = run('blood', step, tmp);

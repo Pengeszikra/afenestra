@@ -16,6 +16,10 @@ Afenestra: a terminal with tiles, where a tile can also show a 3D scene or a pro
 In a shell inside Afenestra the last three use that shell's tile, and the terminal is back when they end.
 Elsewhere they open a window. "afna open SCENE" and "afna run PROGRAM" say which one you mean.
 
+  afna record gif|movie|FILE [--tile]
+                                record the window, or this tile, as an animated GIF or a movie
+  afna record stop              end the recording
+
   afna install-app              (npm, macOS) put Afenestra.app into ~/Applications
   afna --version | --help
 
@@ -35,6 +39,8 @@ Keys on macOS (elsewhere)
   Cmd+1 to Cmd+9  (Ctrl+Shift)      go to a tile by its number
   Shift+Cmd+Enter  (Ctrl+Shift+Enter)  fill the window with the tile, and back
   Cmd+J  (Ctrl+Shift+J)             the terminal behind the picture, and back
+  Shift+Cmd+G  (Ctrl+Shift+G)       record the terminals as a GIF, and stop
+  Shift+Cmd+R  (Ctrl+Shift+R)       record the window as a movie, and stop
   Cmd+.  (Ctrl+Shift+.)             send Ctrl+C to the tile's shell, which ends a program
 
 On a web page
@@ -172,8 +178,8 @@ needs { ui.WindowHost, std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
 }
 
 /// Runs a window shortcut.
-fn perform(act: Act, mut b: Board, mut shells: Vec<ui.terminal.LocalSession>, mut seed: Seed, mut sh: ui.Window, now: u64)
-needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+fn perform(act: Act, mut b: Board, mut reel: Reel, mut shells: Vec<ui.terminal.LocalSession>, mut seed: Seed, mut sh: ui.Window, now: u64)
+needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
     let .Some(i) = b.index(b.focus) else { return }
     let to: Option<u64> = match act {
         .Split { axis } => {
@@ -190,6 +196,10 @@ needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys
             return
         }
         .Close => { if b.tiles[i].lets_go(now) { drop_tile(mut b, mut shells, i, mut sh, now) }; return }
+        .Record { movie } => {
+            if reel.on { reel.stop(now) } else { reel.start(Wish { movie }, b.focus, b, scale_of(sh, false), now) }
+            return
+        }
         .Zoom => { b.zoom = !b.zoom; b.arrange(now); return }
         .Flip => {
             if b.tiles[i].r.shows() || b.tiles[i].viewing { b.tiles[i].flip = !b.tiles[i].flip }
@@ -206,7 +216,7 @@ needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys
     }
 }
 
-fn run(o: Options) -> u8 needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
+fn run(o: Options) -> u8 needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
     let headless = o.screenshot is .Some(_)
     let mode = if headless { ui.SurfaceMode.Headless { scale: .Retina2x } } else {
         // `tabbed` leaves Cmd+W to the tiles.
@@ -242,6 +252,7 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys
     scene.prefer(.Instant)
     let rx = std.bytes.Bytes.with_capacity(65536)
     let hand = Hand {}
+    let reel = Reel {}
     let events = std.buf.filled(EVENTS, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
     let open = true
     let shown = false
@@ -260,6 +271,12 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys
             if !b.tiles[i].ended && !listen(mut b.tiles[i], mut shells[i], mut sh, mut rx, now, mut heard) { b.tiles[i].ended = true }
             if look { b.tiles[i].look_around(wide, high, now) }
             b.tiles[i].admit(now)
+            let wish = std.mem.replace(mut b.tiles[i].wish, .None)
+            if wish is .Some(w) {
+                let id = b.tiles[i].id
+                if !headless && (w.stop || reel.on) { reel.stop(now) }
+                if !headless && !w.stop { reel.start(w, id, b, scale_of(sh, false), now) }
+            }
             b.tiles[i].attend(mut sh)
         }
         if heard { busy_ns = now }
@@ -286,7 +303,7 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys
             let t = std.sys.Clock.now()
             busy_ns = t
             if !on_event(events.get(i), mut b, mut hand, sh, t) { open = false }
-            for act in std.mem.replace(mut b.todo, []) { perform(act, mut b, mut shells, mut seed, mut sh, t) }
+            for act in std.mem.replace(mut b.todo, []) { perform(act, mut b, mut reel, mut shells, mut seed, mut sh, t) }
             b.settle(t)
         }
         if b.tiles.is_empty() { break }
@@ -301,6 +318,8 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys
         for i in 0..b.tiles.len() { obey(mut b.tiles[i], mut shells[i], mut sh, t) }
         if t - drawn < FRAME_NS && shown { continue }
         let dirty = false
+        let words = reel.words(t)
+        if words != b.recording { b.recording = words; dirty = true }
         for i in 0..b.tiles.len() {
             if b.tiles[i].f.pane.has_pending_snapshot() { b.tiles[i].f.pane.flush_snapshot() }
             b.tiles[i].f.pane.tick(t, mut b.tiles[i].actions)
@@ -326,11 +345,15 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys
             for i in 0..b.tiles.len() { b.tiles[i].f.pane.mark_presented() }
             sync_ime(b, mut sh)
             drawn = t
+            reel.fresh = true
         }
+        if reel.orphan(b) { reel.stop(t) }
+        if reel.due(t) { reel.shoot(b, sh, scale_of(sh, false), t) }
         if named != b.title { named = b.title.clone(); let _ = sh.set_title(named) }
         let _ = sh.set_cursor(pointer_shape(b, hand))
         if !shown { sh.set_visible(true); shown = true }
     }
+    reel.stop(std.sys.Clock.now())
     if o.screenshot is .Some(path) {
         let t = std.sys.Clock.now()
         b.tiles[0].f.pane.flush_snapshot()
@@ -374,7 +397,7 @@ fn is_program(given: [str]) -> bool needs { std.sys.Env, std.sys.Fs } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, MovieSys } {
         let all = std.os.args()
         let given = all[0..all.len()]
         let web = given.len > 0 && (given[0] == "web" || given[0].starts_with("https://") || given[0].starts_with("http://"))
@@ -384,6 +407,7 @@ pub fn main() -> u8 {
             if std.sys.Env.var(MAILBOX) is .Some(_) { return run_web(given) }
             return run(Options { run: again("web", given) })
         }
+        if given.len > 0 && given[0] == "record" { return send_wish(given[1..given.len], std.sys.Env.var(MAILBOX)) }
         let named = given.len > 0 && given[0] == "run"
         if named { given = given[1..given.len] }
         let mailbox = std.sys.Env.var(MAILBOX)
