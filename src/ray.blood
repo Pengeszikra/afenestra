@@ -86,10 +86,28 @@ fn ray_note(me: str) -> Option<str> {
     .Some(std.path.join(contents, "Resources/bloo3d-ray"))
 }
 
-/// Where Bloo3D-Ray is: `BLOO3D_RAY`, the place the app was told, or the checkout beside this one.
+/// The folder of Bloo3D-Ray, if it is there with its editor.
+fn ray_at(path: str) -> Option<str> needs { std.sys.Fs } {
+    let home = try { std.sys.Fs.resolve(path)? } catch { _ => return .None }
+    if (std.sys.Fs.exists(std.path.join(home, "editor/native.mjs")) ?? false)
+        && (std.sys.Fs.exists(std.path.join(home, "bloo3d-ray")) ?? false) { .Some(home) } else { .None }
+}
+
+/// The one on the PATH, if the program is beside its editor, as Homebrew's is. The one from npm has no editor.
+fn ray_along(folders: str) -> Option<str> needs { std.sys.Fs } {
+    for d in folders.split(":") {
+        if d.is_empty() { continue }
+        let program = try { std.sys.Fs.resolve(std.path.join(d, "bloo3d-ray"))? } catch { _ => continue }
+        if ray_at(std.path.parent(program) ?? "/") is .Some(home) { return .Some(home) }
+    }
+    .None
+}
+
+/// Where Bloo3D-Ray is: `BLOO3D_RAY`, the place the app was told, the checkout beside this one, or on the PATH.
 fn ray_home() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let places: Vec<str> = []
-    if std.sys.Env.var("BLOO3D_RAY") is .Some(p) { places.push(p) } else {
+    let given = std.sys.Env.var("BLOO3D_RAY")
+    if given is .Some(p) { places.push(p.clone()) } else {
         let me = try { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } catch { _ => return .None }
         if ray_note(me) is .Some(note) {
             let told = (try { std.sys.Fs.read_text(note)? } catch { _ => "" }).trim()
@@ -100,12 +118,10 @@ fn ray_home() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
         for _ in 0..3u64 { up = std.path.parent(up) ?? "/" }
         places.push(std.path.join(up, "bloo3D-ray"))
     }
-    for p in places {
-        let home = try { std.sys.Fs.resolve(p)? } catch { _ => continue }
-        if (std.sys.Fs.exists(std.path.join(home, "editor/native.mjs")) ?? false)
-            && (std.sys.Fs.exists(std.path.join(home, "bloo3d-ray")) ?? false) { return .Some(home) }
-    }
-    .None
+    for p in places { if ray_at(p) is .Some(home) { return .Some(home) } }
+    if given is .Some(_) { return .None }
+    // The PATH that has node on it, so that an app from the Finder finds it too.
+    if node_path() is .Some((_, path)) { ray_along(path) } else { .None }
 }
 
 /// Starts the editor with a hidden window of `w` by `h` points.

@@ -11,6 +11,13 @@
 | `afna` | Blood desktop application with terminal, scene, program and web tiles | `npm install -g afenestra` |
 | `rafna` | Rust terminal multiplexer with its own PTYs and VT parser | `cargo install afenestra --locked` |
 
+With [Homebrew](https://brew.sh) on a Mac with Apple silicon (macOS 15 or newer) you get both, ready to run, without a compiler:
+
+```sh
+brew install pengeszikra/tap/afenestra
+brew install pengeszikra/tap/bloo3d-ray pengeszikra/tap/markblood   # optional: the scene editor, and colours in afna files
+```
+
 Both commands can coexist. This is a preview. Rust runs in your current terminal without Blood. It forwards graphical requests to the separately installed `afna`, which can open a separate window. The two interfaces have different shortcuts.
 
 ## Try it from source
@@ -47,7 +54,7 @@ This puts `Afenestra.app` into `~/Applications`, so it starts from Spotlight, th
 terminal. The app is a copy of the program `afna` starts, with `blood-browser` when that is
 beside it, and the library for [graphical programs](#graphical-programs) when SDL2 is installed. It is built and signed on your Mac, for your Mac: run the command again after an update.
 
-Scenes open in the Bloo3D-Ray checkout beside Afenestra's. For one elsewhere:
+Scenes open in the Bloo3D-Ray checkout beside Afenestra's, or in the one from Homebrew. For one elsewhere:
 `BLOO3D_RAY=~/code/bloo3D-ray afna install-app`. The app finds `node` through your login shell.
 
 ## Using afna
@@ -168,8 +175,9 @@ A bar along the lower edge shows how far the film is while it is paused and afte
 
 ### The editor
 
-Scenes open in [Bloo3D-Ray](https://github.com/Pengeszikra/bloo3D-ray). Afenestra looks for its checkout beside its own,
-or where `BLOO3D_RAY` points. It needs the built `bloo3d-ray` program there and `node` (22 or newer) on the `PATH`.
+Scenes open in [Bloo3D-Ray](https://github.com/Pengeszikra/bloo3D-ray). Afenestra looks where `BLOO3D_RAY` points, or
+for its checkout beside its own, then for the one from Homebrew on the `PATH`. A checkout needs the built `bloo3d-ray`
+program, and both need `node` (22 or newer) on the `PATH`.
 The editor has all its own keys and commands; its [README](https://github.com/Pengeszikra/bloo3D-ray#editor) lists them.
 `/save NAME` writes the scene to Downloads, and `/quit` brings the terminal back.
 
@@ -256,7 +264,7 @@ joints and animations. Of the saved view it uses only the camera and the backgro
 
 Blood sources live in `src/`, optional native helpers in `native/`, the npm launcher in `npm/` and the Rust binary in `rust/`. The npm module also exports frozen project metadata and `afenestra/logo.svg`.
 
-Run from a clean `main` checkout with npm publish access. Preview the next version without writing files or contacting either registry.
+Run from a clean `main` checkout with npm publish access. Preview the next version: this runs the tests, builds the Homebrew package into `dist/` and shows it, and publishes nothing.
 
 ```sh
 npm run release -- --dry-run
@@ -271,7 +279,13 @@ cargo test --locked
 npm run release
 ```
 
-The release script pulls with fast-forward only, runs npm tests, updates the shared version in the npm, Blood and Rust sources and lockfiles, then publishes **only to npm**. It commits and pushes the version to `origin/main` after publication. If publishing fails, it restores the local versions. If Git fails after publication, finish the commit or push manually.
+The release script pulls with fast-forward only, runs npm tests, updates the shared version in the npm, Blood and Rust sources and lockfiles, builds the Homebrew package and publishes to npm. Then it commits and tags the version, pushes both, puts the package on GitHub and its formula into [homebrew-tap](https://github.com/Pengeszikra/homebrew-tap#releases), which is expected beside this folder and is cloned there when it is missing. It needs a logged in `gh`. If publishing to npm fails, it restores the local versions. If anything fails after that, this does the rest, and with a version after it repairs an older one:
+
+```sh
+npm run release -- --homebrew
+```
+
+It does not publish to crates.io.
 
 To publish the same version on crates.io, use the resulting clean checkout.
 

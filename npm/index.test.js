@@ -57,7 +57,7 @@ test('one bump updates all six project versions including the Cargo lock entry',
   for (const {path, after} of changes) assert.ok(after.includes('"' + next + '"'), path);
 });
 
-import {existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {BUNDLE_ID, findRay, makeApp} from './app.js';
@@ -75,6 +75,17 @@ test('Bloo3D-Ray is where BLOO3D_RAY says, or beside the checkout', () => {
     assert.match(findRay(join(folder, 'afenestra'), {}), /bloo3D-ray$/);
     assert.match(findRay('/nowhere/afenestra', {BLOO3D_RAY: ray}), /bloo3D-ray$/);
     assert.equal(findRay(join(folder, 'afenestra'), {BLOO3D_RAY: '/nowhere'}), '');
+    // On the PATH: a link to the program beside its editor. Homebrew's lasting name for it comes first.
+    const brew = join(folder, 'brew');
+    mkdirSync(join(brew, 'bin'), {recursive: true});
+    symlinkSync(join(ray, 'bloo3d-ray'), join(brew, 'bin/bloo3d-ray'));
+    const path = {PATH: '/nowhere:' + join(brew, 'bin')};
+    assert.equal(findRay('/nowhere/afenestra', path), realpathSync(ray));
+    mkdirSync(join(brew, 'opt/bloo3d-ray'), {recursive: true});
+    symlinkSync(ray, join(brew, 'opt/bloo3d-ray/libexec'));
+    assert.equal(findRay('/nowhere/afenestra', path), join(brew, 'opt/bloo3d-ray/libexec'));
+    rmSync(join(ray, 'editor'), {recursive: true});
+    assert.equal(findRay('/nowhere/afenestra', path), '');
   } finally { rmSync(folder, {recursive: true, force: true}); }
 });
 
@@ -120,5 +131,8 @@ test('the library for SDL2 programs is built once, and again when its source is 
     writeFileSync(join(folder, 'native/build.sh'), 'echo "SDL2 is missing" >&2; exit 3');
     rmSync(library);
     assert.equal(ensureGuest(folder, folder), 'SDL2 is missing');
+    writeFileSync(library, '');
+    rmSync(join(folder, 'native'), {recursive: true});
+    assert.equal(ensureGuest(folder, folder), '');
   } finally { rmSync(folder, {recursive: true, force: true}); }
 });

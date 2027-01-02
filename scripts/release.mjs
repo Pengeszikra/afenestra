@@ -1,6 +1,7 @@
 import {execFileSync} from 'node:child_process';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {nextVersion, displayVersion, plan} from './version.mjs';
+import homebrew from './homebrew.mjs';
 
 const git = (...args) => execFileSync('git', args, {encoding:'utf8'}).trim();
 const run = (cmd, args, env = process.env) => execFileSync(cmd, args, {stdio:'inherit', env});
@@ -18,9 +19,14 @@ function checkTree() {
   return tracked;
 }
 
-function release() {
+async function release() {
   const args = process.argv.slice(2);
-  if (args.some(arg => arg !== '--dry-run')) throw Error('Usage: npm run release [-- --dry-run]');
+  const {name, version} = JSON.parse(readFileSync('package.json','utf8'));
+  if (args[0] === '--homebrew' && args.length < 3 && !args[1]?.startsWith('-')) {
+    // Finishes or repairs what follows npm, for the version here or the one named.
+    return homebrew.repair({name, version: args[1] ?? version, paths: plan(version, version).map(f => f.path)});
+  }
+  if (args.some(arg => arg !== '--dry-run')) throw Error('Usage: npm run release [-- --dry-run | --homebrew [VERSION]]');
   const dry = args.includes('--dry-run') || process.env.npm_config_dry_run === 'true';
   if (!dry) {
     checkTree();
@@ -29,13 +35,19 @@ function release() {
     if (before !== git('rev-parse','HEAD')) throw Error('Updated main. Run npm run release again.');
   }
 
-  const {name, version} = JSON.parse(readFileSync('package.json','utf8'));
   const next = nextVersion(version);
   const files = plan(version, next);
   console.log(name + ': ' + version + ' -> ' + next + ' (' + displayVersion(next) + ')');
-  if (dry) return;
+  if (dry) {
+    npm(['test']);
+    return homebrew.preview(await homebrew.build({name, version: next, files, ref: homebrew.working()}));
+  }
 
+  npm(['whoami']);
+  homebrew.ready(next);
   npm(['test']);
+  // Built before npm has the version, which cannot be taken back.
+  const made = await homebrew.build({name, version: next, files});
   const tracked = checkTree();
   const paths = files.map(f => f.path).filter(path => tracked.has(path));
   try {
@@ -48,19 +60,18 @@ function release() {
     throw error;
   }
 
-  const label = name + '@' + next;
-  console.log('Published ' + label + ' to npm.');
+  console.log('Published ' + name + '@' + next + ' to npm.');
   try {
-    run('git',['commit','-m','release: ' + label,'--',...paths]);
-    run('git',['push','origin','main']);
+    homebrew.commit({name, version: next, paths});
+    if (made) await homebrew.publish({name, version: next, made});
   } catch (error) {
-    console.error('Already on npm. Finish the commit or push without republishing.');
+    console.error('Already on npm. Finish the rest with: npm run release -- --homebrew');
     throw error;
   }
   console.log('To release the same version on crates.io, run cargo publish --locked');
 }
 
-try { release(); }
+try { await release(); }
 catch (error) {
   console.error('release: ' + error.message);
   process.exitCode = 1;

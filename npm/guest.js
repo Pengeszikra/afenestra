@@ -10,7 +10,8 @@ export function ensureGuest(root, folder) {
   if (process.platform !== 'darwin') return 'it is for macOS';
   const source = join(root, 'native', 'guest.c');
   const library = join(folder, GUEST);
-  if (existsSync(library) && statSync(library).mtimeMs >= statSync(source).mtimeMs) return '';
+  // A package from Homebrew has the library ready, without its source.
+  if (existsSync(library) && (!existsSync(source) || statSync(library).mtimeMs >= statSync(source).mtimeMs)) return '';
   const { status, error, stderr } = spawnSync('/bin/sh', [join(root, 'native', 'build.sh'), library], { encoding: 'utf8' });
   return status === 0 ? '' : error?.message || stderr.trim() || 'the compiler failed';
 }

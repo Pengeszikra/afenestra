@@ -1,7 +1,7 @@
 // afna install-app: Afenestra.app for the Finder, the Dock and Spotlight, made of the program built here.
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { version } from './index.js';
 import { GUEST, ensureGuest } from './guest.js';
@@ -36,10 +36,22 @@ ${Object.entries({
 </plist>
 `;
 
-/** The Bloo3D-Ray to use from the app: the one BLOO3D_RAY names, or the checkout beside this one. */
+const hasEditor = home => ['editor/native.mjs', 'bloo3d-ray'].every(path => existsSync(join(home, path)));
+
+/** The Bloo3D-Ray to use from the app: the one BLOO3D_RAY names, the checkout beside this one, or the one on the
+ *  PATH that has the editor, as Homebrew's does (the one from npm has not). */
 export function findRay(root, env = process.env) {
-  const home = env.BLOO3D_RAY || join(dirname(root), 'bloo3D-ray');
-  return ['editor/native.mjs', 'bloo3d-ray'].every(path => existsSync(join(home, path))) ? realpathSync(home) : '';
+  const given = env.BLOO3D_RAY || join(dirname(root), 'bloo3D-ray');
+  if (hasEditor(given)) return realpathSync(given);
+  if (env.BLOO3D_RAY) return '';
+  for (const folder of (env.PATH ?? '').split(delimiter)) {
+    const program = join(folder, 'bloo3d-ray');
+    if (!folder || !existsSync(program)) continue;
+    // Homebrew's own name for the newest version: the app must still find it after an update.
+    const steady = join(dirname(folder), 'opt/bloo3d-ray/libexec');
+    for (const home of [steady, dirname(realpathSync(program))]) if (hasEditor(home)) return home;
+  }
+  return '';
 }
 
 function tool(command, argv) {
