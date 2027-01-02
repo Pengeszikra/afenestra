@@ -23,10 +23,11 @@ pub struct Board {
     /// Whether the window has the keyboard.
     active: bool = true
     todo: Vec<Act> = []
+    splash: Splash
 }
 
 pub fn Board.new(w: f32, h: f32, top: f32) -> Board {
-    let b = Board { tree: Tree.one(0), plan: Plan { places: [], bars: [] }, w, h, top }
+    let b = Board { splash: Splash.none(), tree: Tree.one(0), plan: Plan { places: [], bars: [] }, w, h, top }
     b.plan = b.tree.plan(b.room())
     b
 }

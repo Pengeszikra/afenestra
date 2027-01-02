@@ -167,12 +167,24 @@ struct Seed { base: str, metrics: ui.terminal.CellMetrics, icons: bool, plain: b
 fn grow(
     mut b: Board, mut shells: Vec<ui.terminal.LocalSession>, seed: Seed, id: u64, cwd: str, run: [str], now: u64
 ) needs { std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let size = b.grid(id, seed.metrics)
+    shells.push(start_shell(mailbox_of(seed.base, id), cwd, size, run)?)
+    b.seat(seed, id, size, now)
+}
+
+fn mailbox_of(base: str, id: u64) -> str { "$base-$id.open" }
+
+/// How many rows and columns fit in the place of tile `id`.
+fn Board.grid(b: Board, id: u64, metrics: ui.terminal.CellMetrics) -> vt.GridSize {
     let plan = b.tree.plan(b.room())
     let body = b.room()
     for p in plan.places { if p.id == id { body = inner(p.area, plan.places.len() > 1) } }
-    let size = seed.metrics.grid_for(body.w, body.h)
-    let mailbox = "${seed.base}-$id.open"
-    shells.push(start_shell(mailbox, cwd, size, run)?)
+    metrics.grid_for(body.w, body.h)
+}
+
+/// Adds the tile of a shell that runs, and gives it the keyboard.
+fn Board.seat(mut b: Board, seed: Seed, id: u64, size: vt.GridSize, now: u64) {
+    let mailbox = mailbox_of(seed.base, id)
     b.tiles.push(Tile.new(id, mailbox, seed.metrics, size, seed.icons, seed.plain))
     b.focus = id
     b.zoom = false
@@ -271,26 +283,34 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Lib
         ui.SurfaceMode.Standard { start_hidden: true, tabbed: true, min_w_pt: 480.0, min_h_pt: 320.0 }
     }
     let (w, h): (f32, f32) = (1180.0, 720.0)
-    let sh = ui.Window.open(w, h, "Afenestra", .Dark, mode)
-    if !sh.is_open() { std.sys.Stdio.eprintln("afna: the window could not be opened"); return 1 }
-    defer sh.close()
-
     let started = std.sys.Clock.now()
     // On a Mac the window's buttons lie over the content.
     let b = Board.new(w, h, if !headless && std.os.target() is .MacOs { TITLE_BAR_PT } else { 0.0 })
-    let shells: Vec<ui.terminal.LocalSession> = []
     let temp = std.sys.Env.var("XDG_RUNTIME_DIR") ?? std.sys.Env.var("TMPDIR") ?? "/tmp"
-    let seed = Seed {
-        base: std.path.join(temp, "afna-${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}")
-        metrics: measure(sh, headless), icons: sh.has_cap(ui.CAP_ICONS), plain: o.view
-    }
+    let base = std.path.join(temp, "afna-${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}")
     let here = (try std.sys.Fs.resolve(".")).unwrap_or("/")
     let cwd = if here == "/" { std.sys.Env.var("HOME") ?? "/" } else { here }
-    if (try grow(mut b, mut shells, seed, 0, cwd, [], started)) is .Err(_) {
+    // The shell takes longest to start, so it does not wait for the window. Its size is a guess until the font is measured.
+    let guess = b.grid(0, ui.terminal.CellMetrics.default_mono())
+    let first = match move try start_shell(mailbox_of(base, 0), cwd, guess, []) {
+        .Ok(shell) => move shell
+        .Err(_) => { std.sys.Stdio.eprintln("afna: your shell could not be started"); return 1 }
+    }
+    let shells: Vec<ui.terminal.LocalSession> = []
+    shells.push(move first)
+    let sh = ui.Window.open(w, h, "Afenestra", .Dark, mode)
+    if !sh.is_open() {
         for s in move shells { let _ = s.kill_and_close() }
-        std.sys.Stdio.eprintln("afna: your shell could not be started")
+        let _ = try std.sys.Fs.remove("${mailbox_of(base, 0)}.pid")
+        std.sys.Stdio.eprintln("afna: the window could not be opened")
         return 1
     }
+    defer sh.close()
+    let seed = Seed { base, metrics: measure(sh, headless), icons: sh.has_cap(ui.CAP_ICONS), plain: o.view }
+    let size = b.grid(0, seed.metrics)
+    if size != guess { let _ = try shells[0].resize(size, .None) }
+    b.seat(seed, 0, size, started)
+    b.splash.on = !headless
     let (wide, high) = screen_of(b, sh)
     if o.scene is .Some(name) { b.tiles[0].open((try std.sys.Fs.resolve(name)).unwrap_or(name.clone()), wide, high) }
     if !o.run.is_empty() { let _ = try shells[0].send(std.bytes.of_str("${o.run}\n")) }
@@ -354,11 +374,13 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Lib
 
         let restless = false
         for t in b.tiles { if t.s.rough || t.f.pane.dirty || t.f.pane.has_pending_snapshot() { restless = true } }
-        let wait: u64 = if heard { 0 } else if restless || now - busy_ns < 500_000_000 { 4 } else { 16 }
+        let wait: u64 = if heard { 0 } else if b.splash.on { 16 } else if restless || now - busy_ns < 500_000_000 { 4 } else { 16 }
         let count = sh.poll(wait, mut std.buf.slice_mut(mut events, 0, EVENTS))
         for i in 0..count {
             let t = std.sys.Clock.now()
             busy_ns = t
+            let kind = events.get(i).kind
+            if kind == ui.engine.EV_KEY || kind == ui.engine.EV_TEXT || kind == ui.engine.EV_DOWN { b.splash.on = false }
             if !on_event(events.get(i), mut b, mut hand, sh, t) { open = false }
             for act in std.mem.replace(mut b.todo, []) { perform(act, mut b, mut reel, mut shells, mut seed, mut sh, t) }
             b.settle(t)
@@ -377,6 +399,15 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Lib
         let dirty = false
         let words = reel.words(t)
         if words != b.recording { b.recording = words; dirty = true }
+        if b.splash.on {
+            if b.tiles.len() > 1 || b.tiles[0].f.front != .Terminal || !b.tiles[0].f.problem.is_empty() || b.splash.since > 0 && splash_over(t - b.splash.since, spoke(b.tiles[0])) {
+                b.splash.on = false
+            } else if b.splash.paint(b.tiles[0].f.pane.metrics.scale_factor, mut sh, t) { dirty = true }
+        } else if !b.splash.image.is_none() {
+            sh.release_image(b.splash.image)
+            b.splash = Splash.none()
+            dirty = true
+        }
         if b.flash_until > 0 && t >= b.flash_until { b.flash_until = 0; dirty = true }
         // The sign of the picture before is not in the next one.
         if !wishes.is_empty() { if b.flash_until > 0 { b.flash_until = 0 }; dirty = true }
@@ -416,7 +447,7 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Lib
             reply(w.reply, got)
             b.tiles[0].f.pane.dirty = true
         }
-        if named != b.title { named = b.title.clone(); let _ = sh.set_title(named) }
+        if named != b.title { named = b.title.clone(); let _ = sh.set_title(if b.top > 0.0 { named.clone() } else { "$named - Afenestra $VERSION" }) }
         let _ = sh.set_cursor(pointer_shape(b, hand))
         if !shown { sh.set_visible(true); shown = true }
     }

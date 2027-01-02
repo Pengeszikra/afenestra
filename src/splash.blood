@@ -1,0 +1,109 @@
+/// What the window shows until the first shell speaks: the name as solid letters, and the version.
+namespace afna
+
+/// The letters Bloo3D-Ray writes with (its editor/hud.mjs): six rows of four dots.
+const LETTERS: [(u8, [u8; 6]); 7] = [
+    (65u8, [6u8, 9u8, 9u8, 15u8, 9u8, 9u8]), (69u8, [15u8, 8u8, 14u8, 8u8, 8u8, 15u8]), (70u8, [15u8, 8u8, 14u8, 8u8, 8u8, 8u8]),
+    (78u8, [9u8, 13u8, 13u8, 11u8, 11u8, 9u8]), (82u8, [14u8, 9u8, 9u8, 14u8, 10u8, 9u8]), (83u8, [7u8, 8u8, 6u8, 1u8, 1u8, 14u8]),
+    (84u8, [14u8, 4u8, 4u8, 4u8, 4u8, 4u8]),
+]
+const NAME: str = "AFENESTRA"
+const FRONT: Rgb = Rgb { r: 241u8, g: 235u8, b: 226u8 }
+const SIDE: Rgb = Rgb { r: 204u8, g: 0u8, b: 0u8 }
+const NIGHT: Rgb = Rgb { r: 20u8, g: 21u8, b: 26u8 }
+
+const LOGO_W: f32 = 520.0
+const LOGO_H: f32 = 200.0
+/// A quick shell leaves the logo this long. A key or a click ends it at once.
+const SPLASH_MIN_NS: u64 = 700_000_000
+/// A shell that says nothing is shown as it is after this.
+const SPLASH_MAX_NS: u64 = 8_000_000_000
+/// More pictures a second would take time from the shell, which is starting.
+const SPLASH_FRAME_NS: u64 = 33_000_000
+
+pub struct Splash {
+    on: bool = false
+    /// When its first picture was drawn.
+    since: u64 = 0
+    drawn: u64 = 0
+    image: ui.ImageId
+    model: Option<Model> = .None
+    canvas: Canvas
+}
+
+pub fn Splash.none() -> Splash { Splash { image: ui.ImageId.none(), canvas: Canvas.new() } }
+
+fn dots(letter: u8) -> [u8; 6] {
+    for (known, rows) in LETTERS { if known == letter { return rows } }
+    [0u8; 6]
+}
+
+fn lit(rows: [u8; 6], x: i64, y: i64) -> bool {
+    x >= 0 && x < 4 && y >= 0 && y < 6 && (rows[y.to_u64()] & (8u8 >> x.to_u8())) != 0u8
+}
+
+fn Model.plate(mut m: Model, a: V3, b: V3, c: V3, d: V3, n: V3, rgb: Rgb) {
+    m.tris.push(Tri { a, b, c, n, ink: Ink { rgb } })
+    m.tris.push(Tri { a, b: c, c: d, n, ink: Ink { rgb } })
+    m.faces += 1
+}
+
+/// The name as blocks, without the faces between two dots, which nobody sees.
+pub fn logo() -> Model {
+    let m = blank_model()
+    m.background = NIGHT
+    m.radius = 23.0
+    let left = -(NAME.len().to_f64() * 5.0 - 1.0) / 2.0
+    for i in 0..NAME.len() {
+        let rows = dots(NAME.byte(i))
+        for y in 0..6i64 {
+            for x in 0..4i64 {
+                if !lit(rows, x, y) { continue }
+                let (x0, y0, z) = (left + i.to_f64() * 5.0 + x.to_f64(), 2.0 - y.to_f64(), 0.9f64)
+                let (x1, y1) = (x0 + 1.0, y0 + 1.0)
+                m.plate(v3(x0, y0, z), v3(x1, y0, z), v3(x1, y1, z), v3(x0, y1, z), v3(0.0, 0.0, 1.0), FRONT)
+                m.plate(v3(x1, y0, -z), v3(x0, y0, -z), v3(x0, y1, -z), v3(x1, y1, -z), v3(0.0, 0.0, -1.0), FRONT)
+                if !lit(rows, x - 1, y) { m.plate(v3(x0, y0, -z), v3(x0, y0, z), v3(x0, y1, z), v3(x0, y1, -z), v3(-1.0, 0.0, 0.0), SIDE) }
+                if !lit(rows, x + 1, y) { m.plate(v3(x1, y0, z), v3(x1, y0, -z), v3(x1, y1, -z), v3(x1, y1, z), v3(1.0, 0.0, 0.0), SIDE) }
+                if !lit(rows, x, y - 1) { m.plate(v3(x0, y1, z), v3(x1, y1, z), v3(x1, y1, -z), v3(x0, y1, -z), v3(0.0, 1.0, 0.0), SIDE) }
+                if !lit(rows, x, y + 1) { m.plate(v3(x0, y0, -z), v3(x1, y0, -z), v3(x1, y0, z), v3(x0, y0, z), v3(0.0, -1.0, 0.0), SIDE) }
+            }
+        }
+    }
+    m
+}
+
+/// The camera `ns` after the start: the letters sway about their upright axis.
+pub fn sway(ns: u64) -> Orbit {
+    let t = ns.to_f64() / 1e9
+    // Far enough for the whole name to fit the width of the picture.
+    Orbit { center: v3(0.0, 0.0, 0.0), dist: 36.0, yaw: -0.62 * std.f64.cos(t * 2.4), pitch: 0.2, radius: 23.0 }
+}
+
+/// Whether the splash is over: the shell has spoken, and the logo was there long enough to be seen.
+pub fn splash_over(shown_ns: u64, spoke: bool) -> bool {
+    shown_ns >= SPLASH_MAX_NS || spoke && shown_ns >= SPLASH_MIN_NS
+}
+
+/// Draws the next picture when it is time. Returns whether there is a new one.
+fn Splash.paint(mut s: Splash, k: f32, mut sh: ui.Window, now: u64) -> bool needs { ui.WindowHost } {
+    if !s.on || s.since > 0 && now - s.drawn < SPLASH_FRAME_NS { return false }
+    if s.since == 0 { s.since = now; s.model = .Some(logo()) }
+    s.drawn = now
+    let (w, h) = ((LOGO_W * k).round().to_u64(), (LOGO_H * k).round().to_u64())
+    if s.model is .Some(m) { render(m, sway(now - s.since), w, h, mut s.canvas) }
+    s.image = sh.replace_image(s.image, s.canvas.rgba, w, h)
+    true
+}
+
+fn draw_splash(s: Splash, room: Area, mut v: ui.View<u8>) {
+    let st = v.style(ui.Style { bg: .Some(PLATE) })
+    let ink = v.style(ui.Style { color: .Some(QUIET), font: ui.Font.sized(14.0, ui.FACE_MONO) })
+    v.col("splash", ui.Box { align: .Center, justify: .Center, style: st, ..sized(room) }) { mut v =>
+        if !s.image.is_none() && room.w >= 1.0 {
+            let w = std.f32.min(LOGO_W, room.w)
+            v.image("logo", ui.Size { w, h: w * LOGO_H / LOGO_W }, s.image)
+        }
+        v.text("version", VERSION, ink)
+    }
+}

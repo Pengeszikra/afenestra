@@ -573,3 +573,26 @@ test "a small picture gets an edge, and squares behind what is clear" {
     assert w == 4 && h == 3 && px.len() == 48
     assert px[20..28] == [200u8, 0u8, 0u8, 255u8, 110u8, 110u8, 110u8, 255u8] && px[0] == 15u8
 }
+
+test "the logo is the whole name, and stays in its picture while it sways" {
+    for i in 0..NAME.len() { assert dots(NAME.byte(i)) != [0u8; 6] }
+    let m = logo()
+    assert m.faces == m.tris.len() / 2 && m.faces > 200
+    let c = Canvas.new()
+    for step in 0..14u64 {
+        render(m, sway(step * 200_000_000), 520, 200, mut c)
+        let inked: u64 = 0
+        for y in 0..200u64 {
+            assert c.pixel(0, y) == NIGHT && c.pixel(519, y) == NIGHT
+            for x in 0..520u64 { if c.pixel(x, y) != NIGHT { inked += 1 } }
+        }
+        for x in 0..520u64 { assert c.pixel(x, 0) == NIGHT && c.pixel(x, 199) == NIGHT }
+        assert inked > 5000
+    }
+}
+
+test "the splash waits for the shell, but not for ever" {
+    assert !splash_over(0, true) && !splash_over(SPLASH_MIN_NS - 1, true)
+    assert splash_over(SPLASH_MIN_NS, true) && !splash_over(SPLASH_MIN_NS, false)
+    assert splash_over(SPLASH_MAX_NS, false)
+}

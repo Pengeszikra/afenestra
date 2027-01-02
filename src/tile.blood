@@ -64,6 +64,11 @@ fn Tile.wants(t: Tile) -> Front {
     if t.flip { .Terminal } else if t.r.shows() { .Ray } else if t.viewing && !t.r.on() { .Viewer } else { .Terminal }
 }
 
+/// Whether the shell has written something: its cursor left the corner.
+fn spoke(t: Tile) -> bool {
+    match t.f.pane.snap.cursor { .Visible { row, col, .. } => row > 0 || col > 0, .Hidden | .ScrolledAway => true }
+}
+
 /// Its name in the title bar.
 fn Tile.called(t: Tile) -> str {
     let name = if t.r.shows() && t.r.web { if t.f.addr.title.is_empty() { t.f.addr.url.clone() } else { t.f.addr.title.clone() } } else if t.r.shows() && t.r.is_guest() { t.r.name.clone() } else { t.title.clone() }

@@ -101,10 +101,17 @@ pub fn draw(b: Board, mut v: ui.View<u8>) {
             v.row("title", ui.Box { w: .Fixed { pt: b.w }, h: .Fixed { pt: b.top }, align: .Center, justify: .Center }) { mut v =>
                 v.text("name", if b.recording.is_empty() { b.title } else { b.recording }, st)
             }
+            // In the corner, unless a long title needs the room.
+            if b.w / 2.0 - b.title.len().to_f32() * 3.5 > 150.0 {
+                let quiet = v.style(ui.Style { color: .Some(QUIET), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+                v.row("version", ui.Box { w: .Fixed { pt: b.w }, h: .Fixed { pt: b.top }, align: .Center, justify: .End, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    v.text("words", "Afenestra $VERSION", quiet)
+                }
+            }
         }
         if b.sign == .All { v.col("all", moved(Area { x: 0.0, y: b.top, w: 0.0, h: 0.0 })) { mut v => draw_sign(b.recording, b.w, mut v) } }
         for t in b.tiles {
-            if t.f.hidden { continue }
+            if t.f.hidden || b.splash.on { continue }
             let sign = if b.sign == (Sign.One { id: t.id }) { b.recording.clone() } else { "" }
             v.col("at-${t.id}", moved(t.f.area)) { mut v => draw_tile(t.f, t.id == b.focus, sign, mut v) }
         }
@@ -114,6 +121,7 @@ pub fn draw(b: Board, mut v: ui.View<u8>) {
                 v.col("bar-${bar.knot}", moved(bar.area)) { mut v => v.rect("line", ui.Box { style: line, ..sized(bar.area) }) }
             }
         }
+        if b.splash.on { v.col("start", moved(b.room())) { mut v => draw_splash(b.splash, b.room(), mut v) } }
         if b.flash_until > 0 { v.col("flash", moved(b.flash)) { mut v => draw_sign("Screenshot", b.flash.w, mut v) } }
     }
 }

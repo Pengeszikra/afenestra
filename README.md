@@ -67,6 +67,10 @@ afna run ./game            # optional macOS guest library
 afna web https://example.com
 ```
 
+The window opens with the name and the version, and gives way to the shell when that writes its first words, or to any
+key or click. On macOS the version also stays in the corner of the title bar. Most of the wait is the shell reading its
+own start files: `time zsh -lic exit` tells how long that takes.
+
 Inside Afenestra the last three use the tile you type them in, and the terminal is back when they end.
 Anywhere else they open a new window. `afna open SCENE`, `afna run PROGRAM` and `afna web ADDRESS` say which one you mean.
 
