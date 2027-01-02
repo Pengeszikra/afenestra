@@ -16,6 +16,7 @@ Afenestra: a terminal with tiles, where a tile can also show a 3D scene or a pro
 In a shell inside Afenestra the last three use that shell's tile, and the terminal is back when they end.
 Elsewhere they open a window. "afna open SCENE" and "afna run PROGRAM" say which one you mean.
 
+  afna play [--loop] FILE       watch a GIF or a movie in the tile
   afna record gif|movie|FILE [--tile]
                                 record the window, or this tile, as an animated GIF or a movie
   afna record stop              end the recording
@@ -47,6 +48,11 @@ On a web page
   Cmd+L  (Ctrl+L)                   type an address, or words to search for
   Cmd+[ and Cmd+]  (Ctrl)           back, forward
   Cmd+R  (Ctrl+R)                   load the page again
+
+While a film plays
+  space or click     pause         left and right  back, forward
+  Home               the start     q or Escape     close
+  click on the bar   go there
 
 The editor has its own keys: ? shows them. In the viewer:
   drag               turn          arrows    turn
@@ -122,11 +128,11 @@ fn measure(sh: ui.Window, headless: bool) -> ui.terminal.CellMetrics needs { ui.
 }
 
 /// `afna open`: leaves the path for the Afenestra this shell runs in.
-fn send_scene(name: str, mailbox: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+fn send_scene(name: str, mailbox: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     try {
         let path = std.sys.Fs.resolve(name)?
         if load(path) is .Err(why) { std.sys.Stdio.eprintln("afna: $why"); return 1 }
-        std.sys.Fs.write_atomic(mailbox, std.bytes.of_str(path))?
+        post(mailbox, path)?
         0
     } catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("afna: $name: cannot be opened"); 1 }
@@ -233,7 +239,7 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Lib
     let shells: Vec<ui.terminal.LocalSession> = []
     let temp = std.sys.Env.var("XDG_RUNTIME_DIR") ?? std.sys.Env.var("TMPDIR") ?? "/tmp"
     let seed = Seed {
-        base: std.path.join(temp, "afna-${std.sys.Clock.wall().ns}")
+        base: std.path.join(temp, "afna-${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}")
         metrics: measure(sh, headless), icons: sh.has_cap(ui.CAP_ICONS), plain: o.view
     }
     let here = (try std.sys.Fs.resolve(".")).unwrap_or("/")
@@ -397,7 +403,7 @@ fn is_program(given: [str]) -> bool needs { std.sys.Env, std.sys.Fs } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, MovieSys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, MovieSys, PlaySys } {
         let all = std.os.args()
         let given = all[0..all.len()]
         let web = given.len > 0 && (given[0] == "web" || given[0].starts_with("https://") || given[0].starts_with("http://"))
@@ -406,6 +412,12 @@ pub fn main() -> u8 {
             std.sys.Process.ignore_sigpipe()
             if std.sys.Env.var(MAILBOX) is .Some(_) { return run_web(given) }
             return run(Options { run: again("web", given) })
+        }
+        if given.len > 0 && given[0] == "play" || given.len == 1 && is_film(given[0]) {
+            if given[0] == "play" { given = given[1..given.len] }
+            std.sys.Process.ignore_sigpipe()
+            let code = run_play(given)
+            return if code == 255 { run(Options { run: again("play", given) }) } else { code }
         }
         if given.len > 0 && given[0] == "record" { return send_wish(given[1..given.len], std.sys.Env.var(MAILBOX)) }
         let named = given.len > 0 && given[0] == "run"

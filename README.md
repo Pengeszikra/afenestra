@@ -102,6 +102,25 @@ Afenestra records its own drawing, so macOS asks for no permission, and neither 
 it. Anything a terminal shows does, passwords and addresses included: look at a recording before you share it. The size
 stays as it was at the start: when the window grows, the rest is cut off. Closing the window or the recorded tile saves it.
 
+### Playing recordings
+
+```sh
+afna play demo.mp4         # also without "play"
+afna play --loop demo.gif  # again and again
+```
+
+The film plays in the tile, and the terminal is back when it is over. Any `.gif` works, and on macOS any `.mp4`, `.mov` or
+`.m4v` that the system can decode, with its sound.
+
+| Key | |
+| --- | --- |
+| space, or a click | pause, go on |
+| left, right | back, forward: a tenth of the film, at most five seconds |
+| Home | the start |
+| q, Escape | close |
+
+A bar along the lower edge shows how far the film is while it is paused and after each of these keys. A click on the bar goes there.
+
 ### The editor
 
 Scenes open in [Bloo3D-Ray](https://github.com/Pengeszikra/bloo3D-ray). Afenestra looks for its checkout beside its own,

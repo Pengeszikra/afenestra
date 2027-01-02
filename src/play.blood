@@ -1,0 +1,302 @@
+/// `afna play FILE`: a recording, or any other movie or GIF, in a tile. Like a web page it is drawn by a process of its
+/// own, which the shell waits for; the terminal is back when it ends.
+namespace afna
+
+extern service PlaySys {
+    fn open(path: [u8]) -> i32 = "afna_play_open";
+    fn width() -> u64 = "afna_play_width";
+    fn height() -> u64 = "afna_play_height";
+    fn length() -> u64 = "afna_play_length";
+    fn at() -> u64 = "afna_play_at";
+    fn go(on: u64) = "afna_play_go";
+    fn seek(ms: u64) = "afna_play_seek";
+    fn picture(mut px: [u8], wait_ms: u64) -> i32 = "afna_play_picture";
+}
+
+const PLAY_HELP: str = "afna: play [--loop] FILE.gif|FILE.mp4"
+/// How long the bar stays after a key.
+const BAR_NS: u64 = 1_500_000_000
+const GIF_CAPS: image.Caps = image.Caps { max_pixels: 67_108_864, max_chunks: 0xffff_ffff }
+
+/// Whether a file name is one that `afna play` takes.
+pub fn is_film(name: str) -> bool {
+    for end in [".gif", ".mp4", ".mov", ".m4v"] { if name.lower().ends_with(end) { return true } }
+    false
+}
+
+/// How long the colour table is that a byte of flags speaks of.
+fn table_of(packed: u8) -> u64 { if packed & 0x80 != 0 { 3 * (2u64 << (packed & 7).to_u64()) } else { 0 } }
+
+/// When each picture of a GIF ends, in milliseconds from its start. What is cut off is left out.
+pub fn gif_ends(data: [u8]) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    if data.len < 13 { return ends }
+    let at = 13 + table_of(data[10])
+    let (sum, delay) = (0u64, 0u64)
+    while at + 2 < data.len {
+        let picture = data[at] == 0x2c
+        if picture {
+            if at + 11 > data.len { return ends }
+            at += 11 + table_of(data[at + 9])
+        } else if data[at] == 0x21 {
+            if data[at + 1] == 0xf9 && at + 6 < data.len { delay = (data[at + 4].to_u64() | data[at + 5].to_u64() << 8) * 10 }
+            at += 2
+        } else { return ends }
+        while true {
+            if at >= data.len { return ends }
+            let n = data[at].to_u64()
+            at += n + 1
+            if n == 0 { break }
+        }
+        if picture {
+            // As browsers do: nobody means a hundredth of a second.
+            sum += if delay <= 10 { 100 } else { delay }
+            delay = 0
+            ends.push(sum)
+        }
+    }
+    ends
+}
+
+/// The picture a GIF shows at a time.
+pub fn picture_at(ends: [u64], ms: u64) -> u64 {
+    let (low, high) = (0u64, ends.len)
+    while low < high {
+        let mid = (low + high) / 2
+        if ends[mid] <= ms { low = mid + 1 } else { high = mid }
+    }
+    std.num.min(low, if ends.len == 0 { 0 } else { ends.len - 1 })
+}
+
+/// How far an arrow key goes: five seconds, and less in a short film.
+pub fn stride_of(long: u64) -> u64 { std.num.clamp(long / 10, 200, 5000) }
+
+struct Film {
+    dir: str
+    movie: bool
+    again: bool
+    w: u64
+    h: u64
+    /// Its length and where it is, in milliseconds.
+    long: u64
+    at: u64 = 0
+    /// For a GIF: its file, the time of its pictures, what reads it, and how many pictures were read.
+    data: Vec<u8> = []
+    ends: Vec<u64> = []
+    reader: Vec<image.GifReader> = []
+    read: u64 = 0
+    /// When the clock of a GIF would have been 0.
+    ticked: u64 = 0
+    paused: bool = false
+    /// The picture, and the same with the bar on it.
+    px: Vec<u8> = []
+    out: Vec<u8> = []
+    bar_until: u64 = 0
+    barred: bool = false
+    fresh: bool = false
+    slot: u64 = 0
+    count: u64 = 0
+    over: bool = false
+    quit: bool = false
+}
+
+fn Film.open(dir: str, path: str, again: bool) -> Option<Film> needs { PlaySys, std.sys.Fs } {
+    if !path.lower().ends_with(".gif") {
+        if PlaySys.open(std.bytes.of_str(path)) != 1 { return .None }
+        let (w, h) = (PlaySys.width(), PlaySys.height())
+        return .Some(Film { dir: dir.clone(), movie: true, again, w, h, long: PlaySys.length(), px: Vec.filled(w * h * 4, 0u8) })
+    }
+    try {
+        let data = std.sys.Fs.read(path)?
+        let ends = gif_ends(data)
+        if ends.is_empty() { return .None }
+        let reader = image.gif_open(data, GIF_CAPS)?
+        let (w, h) = (data[6].to_u64() | data[7].to_u64() << 8, data[8].to_u64() | data[9].to_u64() << 8)
+        let long = ends[ends.len() - 1]
+        .Some(Film { dir: dir.clone(), movie: false, again, w, h, long, data: move data, ends: move ends, reader: [move reader] })
+    } catch { _ => .None }
+}
+
+/// Reads a GIF up to picture `k`. Each builds on the one before, so the way back starts at the front.
+fn Film.turn_to(mut f: Film, k: u64) -> bool {
+    if k + 1 == f.read { return true }
+    try {
+        if k < f.read { f.reader = [image.gif_open(f.data, GIF_CAPS)?]; f.read = 0 }
+        while f.read <= k {
+            if image.gif_next(f.data, mut f.reader[0])? is .None { return false }
+            f.read += 1
+        }
+        f.px.clear()
+        f.px.push_bytes(f.reader[0].frame().pixels)
+        f.fresh = true
+        true
+    } catch { _ => false }
+}
+
+fn Film.go(mut f: Film, now: u64) needs { PlaySys } {
+    if f.movie { PlaySys.go(if f.paused { 0 } else { 1 }) } else { f.ticked = now }
+}
+
+fn Film.pause(mut f: Film, now: u64) needs { PlaySys } {
+    f.paused = !f.paused
+    f.bar_until = now + BAR_NS
+    f.go(now)
+}
+
+fn Film.seek(mut f: Film, ms: u64, now: u64) needs { PlaySys } {
+    // Not quite to the end, or it would be over at once.
+    f.at = std.num.min(ms, f.long - std.num.min(f.long, 100))
+    f.bar_until = now + BAR_NS
+    if f.movie { PlaySys.seek(f.at) }
+    f.go(now)
+}
+
+/// Does what a line from Afenestra says.
+fn Film.obey(mut f: Film, line: str, now: u64) needs { PlaySys } {
+    if !line.starts_with("[") { return }
+    let n: Vec<i32> = []
+    let inside = line[1..line.len].clone().replace("]", "").clone()
+    for p in inside.split(",") { n.push((std.num.parse_f64(p) ?? 0.0).to_i32()) }
+    if n[0] == 11 { f.quit = true; return }
+    if n[0] == 2 && n.len() == 6 && n[4] == 1 {
+        let y = n[2].to_i64()
+        if (f.barred || f.paused) && y >= f.h.to_i64() - 3 * thick(f.h).to_i64() {
+            f.seek(std.num.clamp(n[1].to_i64(), 0, f.w.to_i64()).to_u64() * f.long / f.w, now)
+        } else { f.pause(now) }
+        return
+    }
+    if n[0] != 5 || n.len() != 5 { return }
+    let step = stride_of(f.long)
+    match n[2] {
+        // Space does not flicker while it is held.
+        44 => { if n[4] == 0 { f.pause(now) } }
+        80 => f.seek(f.at - std.num.min(f.at, step), now)
+        79 => f.seek(f.at + step, now)
+        74 => f.seek(0, now)
+        41 => f.quit = true
+        _ => { if n[1] == 113 { f.quit = true } }
+    }
+}
+
+/// Lets the time pass, and gets the picture that belongs to it. False when the film cannot be read.
+fn Film.step(mut f: Film, now: u64) -> bool needs { PlaySys, std.sys.Clock } {
+    if f.movie {
+        let got = PlaySys.picture(mut f.px, 8)
+        if got < 0 { return false }
+        if got == 1 { f.fresh = true }
+        if !f.paused { f.at = std.num.min(PlaySys.at(), f.long) }
+        if got == 2 { f.over = true }
+    } else {
+        std.sys.Clock.sleep(std.time.millis(8))
+        if !f.paused {
+            let gone = (now - std.num.min(f.ticked, now)) / 1_000_000
+            f.at += gone
+            f.ticked += gone * 1_000_000
+        }
+        if f.at >= f.long { f.at = f.long; f.over = true }
+        if !f.turn_to(picture_at(f.ends, f.at)) { return false }
+    }
+    if f.over && f.again {
+        f.over = false
+        f.at = 0
+        if f.movie { PlaySys.seek(0) }
+        f.go(now)
+    }
+    true
+}
+
+/// How thick the bar is for a picture of this height.
+fn thick(h: u64) -> u64 { std.num.clamp(h / 90, 3, 24) }
+
+fn fill(mut px: [u8], w: u64, a: Patch, r: u8, g: u8, b: u8) {
+    for y in a.y..a.y + a.h {
+        for x in a.x..a.x + a.w {
+            let at = (y * w + x) * 4
+            px[at] = r
+            px[at + 1] = g
+            px[at + 2] = b
+            px[at + 3] = 255
+        }
+    }
+}
+
+/// Draws how far the film is along the lower edge, and two strokes in the corner while it waits.
+pub fn draw_bar(mut px: [u8], w: u64, h: u64, at: u64, long: u64, paused: bool) {
+    let t = std.num.min(thick(h), h)
+    let done = std.num.min(w * at / std.num.max(long, 1), w)
+    fill(mut px, w, Patch { x: 0, y: h - t, w, h: t }, 70, 75, 85)
+    fill(mut px, w, Patch { x: 0, y: h - t, w: done, h: t }, 204, 0, 0)
+    if !paused || w < t * 8 || h < t * 8 { return }
+    fill(mut px, w, Patch { x: t, y: t, w: t * 5, h: t * 5 }, 20, 21, 26)
+    fill(mut px, w, Patch { x: t * 2, y: t * 2, w: t, h: t * 3 }, 214, 218, 225)
+    fill(mut px, w, Patch { x: t * 4, y: t * 2, w: t, h: t * 3 }, 214, 218, 225)
+}
+
+/// Puts the picture where Afenestra looks for it, when it has changed.
+fn Film.show(mut f: Film, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bar = f.paused || now < f.bar_until
+    if !f.fresh && bar == f.barred && (!bar || f.paused) { return }
+    f.barred = bar
+    f.fresh = false
+    f.slot = (f.slot + 1) % 3
+    f.count += 1
+    if bar {
+        f.out.clear()
+        f.out.push_bytes(f.px)
+        draw_bar(mut f.out, f.w, f.h, f.at, f.long, f.paused)
+    }
+    let fd = std.sys.Fs.open(std.path.join(f.dir, "frame-${f.slot}"), .ReadWriteCreate)?
+    let wrote = try std.sys.Fs.write_all(fd, if bar { f.out } else { f.px })
+    std.sys.Fs.close(move fd)?
+    wrote?
+    std.sys.Fs.write_atomic(std.path.join(f.dir, "now"), std.bytes.of_str("${f.count} ${f.slot} ${f.w} ${f.h} ${f.w} ${f.h}"))?
+}
+
+/// Plays a file in the tile of this shell until it is over.
+pub fn run_play(given: [str]) -> u8 needs { PlaySys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let (again, name) = (false, "")
+    for a in given {
+        if a == "--loop" { again = true }
+        else if a.starts_with("-") || !name.is_empty() { std.sys.Stdio.eprintln(PLAY_HELP); return 2 }
+        else { name = a.clone() }
+    }
+    if name.is_empty() { std.sys.Stdio.eprintln(PLAY_HELP); return 2 }
+    if !(std.sys.Fs.exists(name) ?? false) { std.sys.Stdio.eprintln("afna: $name: not found"); return 1 }
+    let path = (try std.sys.Fs.resolve(name)).unwrap_or(name.clone())
+    // Outside Afenestra a new window runs the same command.
+    if std.sys.Env.var(MAILBOX) is .None { return 255 }
+    let owner = std.num.parse_u64(std.sys.Env.var(RAY_OWNER) ?? "") ?? 0
+    let opened = Film.open("", path, again)
+    let .Some(f) = move opened else {
+        let why = if std.os.target() is .MacOs || path.lower().ends_with(".gif") { "cannot be played" } else { "movies play only on macOS so far" }
+        std.sys.Stdio.eprintln("afna: $name: $why")
+        return 1
+    }
+    let .Some(guest) = claim(RUN_NOTE, std.path.file_name(path) ?? "film") else { return 1 }
+    f.dir = guest.dir.clone()
+    let code: u8 = 0
+    // When Afenestra has closed the tile, the folder is gone, and nobody needs to hear of it.
+    try { code = attend_film(mut f, owner)? } catch { _ => {} }
+    if code != 0 { std.sys.Stdio.eprintln("afna: $name: cannot be played any further") }
+    let _ = try std.sys.Fs.remove_tree(guest.dir)
+    code
+}
+
+fn attend_film(mut f: Film, owner: u64) -> u8
+needs { PlaySys, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let events = std.path.join(f.dir, EVENTS_FILE)
+    let from: u64 = 0
+    let checked: u64 = 0
+    f.go(std.sys.Clock.now())
+    while !f.quit && !f.over {
+        let now = std.sys.Clock.now()
+        if now - checked > 1_000_000_000 {
+            checked = now
+            if owner < 2 || !alive(owner.to_u32()) { return 0 }
+        }
+        for line in hear(events, mut from)? { f.obey(line, now) }
+        if !f.step(now) { return 1 }
+        f.show(now)?
+    }
+    0
+}

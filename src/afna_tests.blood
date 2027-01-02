@@ -484,3 +484,36 @@ test "what afna record understands" {
     assert act_of(103, 3u32, true) == .Some(.Record { movie: false }) && act_of(82, 3u32, false) == .Some(.Record { movie: true })
     assert act_of(114, 1u32, true) is .None
 }
+
+test "the time of a GIF's pictures" {
+    let (w, h) = (20u64, 10u64)
+    let whole = Patch { x: 0, y: 0, w, h }
+    let film = gif_head(w, h)
+    for (x, time) in [(1u64, 50u64), (5u64, 7u64), (9u64, 0u64)] {
+        film.push_bytes(gif_frame(spotted(w, h, Patch { x, y: 2, w: 3, h: 3 }, 0xff0000ccu32), w, whole, time) ?? [])
+    }
+    film.push(0x3b)
+    let ends = gif_ends(film)
+    assert ends == [500u64, 570u64, 670u64]
+    assert picture_at(ends, 0) == 0 && picture_at(ends, 499) == 0 && picture_at(ends, 500) == 1
+    assert picture_at(ends, 669) == 2 && picture_at(ends, 9999) == 2
+    // Cut off in the middle of the last one.
+    assert gif_ends(film[0..film.len() - 8]).len() == 2
+    assert gif_ends([]).is_empty() && gif_ends(film[0..20]).is_empty()
+}
+
+test "how far an arrow key goes, and what is a film" {
+    assert stride_of(600_000) == 5000 && stride_of(9000) == 900 && stride_of(500) == 200
+    assert is_film("a b.GIF") && is_film("/x/y.mp4") && !is_film("a.3draft") && !is_film("gif")
+}
+
+fn red_at(px: [u8], x: u64, y: u64) -> u8 { px[(y * 100 + x) * 4] }
+
+test "the bar shows how far a film is" {
+    let px: Vec<u8> = Vec.filled(100 * 90 * 4, 9u8)
+    draw_bar(mut px, 100, 90, 250, 1000, true)
+    assert red_at(px, 24, 89) == 204u8 && red_at(px, 25, 89) == 70u8 && red_at(px, 0, 86) == 9u8
+    assert red_at(px, 7, 7) == 214u8 && red_at(px, 50, 50) == 9u8
+    draw_bar(mut px, 100, 90, 5000, 0, false)
+    assert red_at(px, 99, 89) == 204u8
+}

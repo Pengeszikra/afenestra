@@ -243,7 +243,7 @@ fn Reel.stop(mut r: Reel, now: u64) needs { MovieSys, std.sys.Fs } {
 }
 
 /// `afna record`: leaves the wish for the Afenestra this shell runs in.
-fn send_wish(given: [str], mailbox: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+fn send_wish(given: [str], mailbox: Option<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let parsed = try Wish.parse(given)
     let .Ok(w) = move parsed else { std.sys.Stdio.eprintln("afna: record gif|movie|FILE.gif|FILE.mp4 [--tile], or record stop"); return 2 }
     let .Some(box) = mailbox else { std.sys.Stdio.eprintln("afna: record works in a shell inside Afenestra. To start one: afna"); return 1 }
@@ -254,7 +254,7 @@ fn send_wish(given: [str], mailbox: Option<str>) -> u8 needs { std.sys.Fs, std.s
             w.file = if named.is_empty() { new_film(w.movie) } else if named.starts_with("/") { named } else { std.path.join(std.sys.Fs.resolve(".")?, named) }
             if std.sys.Fs.exists(w.file)? { std.sys.Stdio.eprintln("afna: ${w.file} is there already"); return 1 }
         }
-        std.sys.Fs.write_atomic(box, std.bytes.of_str(w.note()))?
+        post(box, w.note())?
         if !w.stop { std.sys.Stdio.write_out("recording ${w.file}\nafna record stop ends it\n")? }
         0
     } catch { _ => { std.sys.Stdio.eprintln("afna: ${w.file} cannot be recorded"); 1 } }

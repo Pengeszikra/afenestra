@@ -19,10 +19,10 @@ Package {
         Grant { via: ["ui.terminal", "http", "tls"], caps: [.Fs] }
         Grant { via: ["ui.terminal", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
-    // Movies are made by the system (native/movie.m). On other systems a stand-in says no.
+    // Movies are made by the system (native/movie.m, native/play.m). On other systems a stand-in says no.
     ffi: Ffi {
-        symbols: ["afna_movie_*"]
-        macos: Link { c_sources: ["native/movie.m"], c_flags: ["-fobjc-arc"], frameworks: ["AVFoundation", "CoreMedia", "CoreVideo", "Foundation"] }
+        symbols: ["afna_movie_*", "afna_play_*"]
+        macos: Link { c_sources: ["native/movie.m", "native/play.m"], c_flags: ["-fobjc-arc"], frameworks: ["AVFoundation", "CoreMedia", "CoreVideo", "Foundation"] }
         linux: Link { c_sources: ["native/movie_none.c"] }
         windows: Link { c_sources: ["native/movie_none.c"] }
     }

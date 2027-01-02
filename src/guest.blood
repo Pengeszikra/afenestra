@@ -113,8 +113,17 @@ fn find_along(name: str, folders: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
+/// Leaves a note for Afenestra. The one before is taken first: two commands in a row must not lose the first.
+fn post(mailbox: str, note: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..200u64 {
+        if !(std.sys.Fs.exists(mailbox)?) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Fs.write_atomic(mailbox, std.bytes.of_str(note))?
+}
+
 /// Asks for the tile of this shell: makes the folder and leaves a note. One program at a time.
-fn claim(kind: str, name: str) -> Option<Guest> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn claim(kind: str, name: str) -> Option<Guest> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Some(mailbox) = std.sys.Env.var(MAILBOX) else {
         std.sys.Stdio.eprintln("afna: this works in a shell inside Afenestra. To start one: afna")
         return .None
@@ -130,13 +139,13 @@ fn claim(kind: str, name: str) -> Option<Guest> needs { std.sys.Env, std.sys.Fs,
         std.sys.Fs.create_dir_mode(guest.dir, 448u32)?
         std.sys.Fs.write_atomic(std.path.join(guest.dir, EVENTS_FILE), std.bytes.of_str(""))?
         std.sys.Fs.write_atomic(lock, std.bytes.of_str(guest.note()))?
-        std.sys.Fs.write_atomic(mailbox, std.bytes.of_str(guest.note()))?
+        post(mailbox, guest.note())?
         .Some(guest)
     } catch { _ => { std.sys.Stdio.eprintln("afna: ${guest.dir} could not be made"); .None } }
 }
 
 /// `afna run`: becomes the program. Returns only when that is not possible.
-pub fn run_guest(given: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+pub fn run_guest(given: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
     let light = given.len > 0 && given[0] == "--light"
     let argv: Vec<str> = []
     for i in (if light { 1u64 } else { 0u64 })..given.len { argv.push(given[i].clone()) }
