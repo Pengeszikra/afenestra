@@ -1,0 +1,479 @@
+/// `afna files`: the files of a folder as a list in the terminal, and a preview of the chosen one in a tile beside it.
+///
+/// The preview is a process of its own (`afna --preview CONTROL`, src/preview.blood). The list tells it through a small
+/// file what to show, and when that file is gone the preview ends, and its tile with it.
+namespace afna
+
+const PREVIEW: str = "--preview"
+const BESIDE_NOTE: str = "beside"
+const FILES_HELP: str = "afna: files [--below|--beside] [FOLDER]"
+const HINTS: str = "q quit  enter open  h up  / filter  J K scroll  p preview  . hidden"
+/// How long the list waits before it shows the next file, so that a held key does not start a program for each.
+const CALM_KEY_NS: u64 = 120_000_000
+/// A terminal this wide has room for a preview on the right.
+const WIDE_COLS: u64 = 100
+
+/// What `afna files` asks of the window: a preview right of its tile or below it, and the file it listens to.
+@derive(Eq, Show)
+pub struct Beside { axis: Axis, control: str }
+
+pub fn Beside.note(x: Beside) -> str { "$BESIDE_NOTE\n${if x.axis == .Right { "right" } else { "down" }}\n${x.control}" }
+
+pub fn Beside.read(note: str) -> Option<Beside> {
+    let p: Vec<str> = []
+    for part in note.split("\n") { p.push(part.clone()) }
+    if p.len() != 3 || p[0] != BESIDE_NOTE || !p[2].starts_with("/") { return .None }
+    .Some(Beside { axis: if p[1] == "right" { .Right } else { .Down }, control: p[2].clone() })
+}
+
+/// What the preview is told: the file, how many rows it was scrolled in all, whose list this is, and where programs are.
+@derive(Eq, Show)
+pub struct Order { file: str = "", rolled: i64 = 0, owner: u64 = 0, path: str = "" }
+
+pub fn Order.note(o: Order) -> str { "${o.rolled}\n${o.owner}\n${o.path}\n${o.file}" }
+
+pub fn Order.read(note: str) -> Option<Order> {
+    let p: Vec<str> = []
+    for part in note.split("\n") { p.push(part.clone()) }
+    if p.len() != 4 { return .None }
+    .Some(Order { rolled: std.num.parse_i64(p[0]) ?? 0, owner: std.num.parse_u64(p[1]) ?? 0, path: p[2].clone(), file: p[3].clone() })
+}
+
+/// How a file is shown.
+@derive(Copy, Eq, Show)
+pub enum Look { Folder, Film, Still, Page, Scene, Text }
+
+pub fn look_of(name: str) -> Look {
+    let low = name.lower()
+    if is_film(low) { return .Film }
+    if is_picture(low) { return .Still }
+    for end in [".html", ".htm", ".svg"] { if low.ends_with(end) { return .Page } }
+    if low.ends_with(".3draft") { .Scene } else { .Text }
+}
+
+@derive(Eq, Show)
+pub struct Entry { name: str, folder: bool, size: u64 }
+
+/// Folders first, then by name; capitals do not matter.
+fn before(a: Entry, b: Entry) -> std.Ordering {
+    if a.folder != b.folder { return if a.folder { .Less } else { .Greater } }
+    let (x, y) = (a.name.lower(), b.name.lower())
+    if x < y { .Less } else if x > y { .Greater } else if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+}
+
+fn entries(dir: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Entry> = []
+    for e in std.sys.Fs.list(dir)? {
+        // A link counts as what it leads to; one that leads nowhere is an empty file.
+        let (folder, size) = try { let s = std.sys.Fs.stat(std.path.join(dir, e.name))?; (s.kind == .Dir, s.len) } catch { _ => (false, 0u64) }
+        out.push(Entry { name: e.name.clone(), folder, size })
+    }
+    out.sort_by(before)
+    out
+}
+
+pub fn size_words(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    let (v, unit) = (n.to_f64() / 1000.0, 0u64)
+    while v >= 999.5 && unit < 3 { v /= 1000.0; unit += 1 }
+    let name = match unit { 0 => "kB", 1 => "MB", 2 => "GB", _ => "TB" }
+    let tenths = (v * 10.0 + 0.5).to_u64()
+    if tenths < 100 { "${tenths / 10}.${tenths % 10} $name" } else { "${(v + 0.5).to_u64()} $name" }
+}
+
+/// How many cells a letter takes.
+fn cells(c: u32) -> u64 {
+    if c >= 0x300 && c <= 0x36f || c >= 0xfe00 && c <= 0xfe0f || c >= 0x200b && c <= 0x200f { return 0 }
+    if c >= 0x1100 && c <= 0x115f || c >= 0x2e80 && c <= 0xa4cf || c >= 0xac00 && c <= 0xd7a3 || c >= 0xf900 && c <= 0xfaff || c >= 0xff00 && c <= 0xff60 || c >= 0x1f300 && c <= 0x1faff || c >= 0x20000 && c <= 0x3fffd { return 2 }
+    1
+}
+
+/// Whether a letter would command the terminal, or turn the direction of the line.
+fn commands(c: u32) -> bool { c < 0x20 || c >= 0x7f && c < 0xa0 || c >= 0x2028 && c <= 0x202e || c >= 0x2066 && c <= 0x2069 }
+
+/// A name in exactly `w` cells. What does not fit is cut, and nothing in it can command the terminal.
+pub fn fitted(name: str, w: u64) -> str {
+    let (out, used) = ("", 0u64)
+    let all: u64 = 0
+    for c in name.chars() { all += if commands(c) { 1 } else { cells(c) } }
+    let room = if all > w { w - std.num.min(w, 1) } else { w }
+    let at: u64 = 0
+    while at < name.len() {
+        let d = std.text.decode_char(name, at)
+        let n = if commands(d.c) { 1 } else { cells(d.c) }
+        if used + n > room { break }
+        out.push(if commands(d.c) { "?" } else { name[at..at + d.len] })
+        used += n
+        at += d.len
+    }
+    if all > w && w > 0 { out.push("\u{2026}"); used += 1 }
+    while used < w { out.push(" "); used += 1 }
+    out
+}
+
+/// The end of a path, which says more than its start.
+pub fn tail_of(path: str, w: u64) -> str {
+    let (n, at) = (0u64, path.len())
+    while at > 0 {
+        let to = path.floor_char_boundary(at - 1)
+        n += cells(std.text.decode_char(path, to).c)
+        if n >= w && to > 0 { return "\u{2026}${path[at..path.len()]}" }
+        at = to
+    }
+    path.clone()
+}
+
+/// What the terminal sends, as far as the list and the preview know it.
+@derive(Copy, Eq, Show)
+pub enum Key { Char { c: u8 }, Enter, Esc, Back, Up, Down, Left, Right, Home, End, PageUp, PageDown, Wheel { down: bool }, Click { x: u64, y: u64 }, Other }
+
+/// The next key, and `i` moves past it. Nothing: the rest is the start of something longer. `last`: no more is coming.
+pub fn next_key(b: [u8], mut i: u64, last: bool) -> Option<Key> {
+    if i >= b.len { return .None }
+    let c = b[i]
+    if c != 0x1b {
+        i += 1
+        return .Some(match c { 13 | 10 => .Enter, 127 | 8 => .Back, _ => Key.Char { c } })
+    }
+    if i + 1 >= b.len { if !last { return .None }; i += 1; return .Some(.Esc) }
+    if b[i + 1] != 0x5b && b[i + 1] != 0x4f { i += 1; return .Some(.Esc) }
+    let e = i + 2
+    while e < b.len && !(b[e] >= 0x40 && b[e] <= 0x7e) { e += 1 }
+    if e >= b.len { if !last { return .None }; i = b.len; return .Some(.Other) }
+    let n: Vec<u64> = [0]
+    let mouse = i + 2 < e && b[i + 2] == 0x3c
+    for k in i + 2..e {
+        let at = n.len() - 1
+        if b[k] >= 48 && b[k] <= 57 { if n[at] < 100000 { n[at] = n[at] * 10 + (b[k] - 48).to_u64() } } else if b[k] == 0x3b { n.push(0) }
+    }
+    let end = b[e]
+    i = e + 1
+    if mouse {
+        if n.len() < 3 { return .Some(.Other) }
+        if n[0] == 64 || n[0] == 65 { return .Some(.Wheel { down: n[0] == 65 }) }
+        return .Some(if n[0] == 0 && end == 0x4d { .Click { x: n[1], y: n[2] } } else { .Other })
+    }
+    .Some(match end {
+        65 => .Up, 66 => .Down, 67 => .Right, 68 => .Left, 72 => .Home, 70 => .End
+        126 => match n[0] { 1 | 7 => .Home, 4 | 8 => .End, 5 => .PageUp, 6 => .PageDown, _ => .Other }
+        _ => .Other
+    })
+}
+
+struct Files {
+    dir: str
+    all: Vec<Entry> = []
+    /// The places in `all` that the filter lets through.
+    seen: Vec<u64> = []
+    at: u64 = 0
+    top: u64 = 0
+    hidden: bool = false
+    filter: str = ""
+    typing: bool = false
+    note: str = ""
+    rows: u64 = 24
+    cols: u64 = 80
+    axis: Option<Axis> = .None
+    control: str
+    mailbox: str
+    preview: bool = true
+    rolled: i64 = 0
+    told: str = ""
+    moved: u64 = 0
+    quit: bool = false
+}
+
+fn Files.sift(mut f: Files) {
+    f.seen = []
+    let want = f.filter.lower()
+    for i in 0..f.all.len() {
+        if !f.hidden && f.all[i].name.starts_with(".") { continue }
+        if want.is_empty() || f.all[i].name.lower().contains(want) { f.seen.push(i) }
+    }
+    f.at = std.num.min(f.at, std.num.max(f.seen.len(), 1) - 1)
+}
+
+fn Files.chosen(f: Files) -> Option<Entry> { if f.at < f.seen.len() { .Some(f.all[f.seen[f.at]].clone()) } else { .None } }
+
+/// Puts the bar on a name, if it is there.
+fn Files.find(mut f: Files, name: str) { for i in 0..f.seen.len() { if f.all[f.seen[i]].name == name { f.at = i } } }
+
+fn Files.enter(mut f: Files, dir: str) needs { std.sys.Fs } {
+    try {
+        let all = entries(dir)?
+        f.dir = dir.clone()
+        f.all = move all
+        f.filter = ""
+        f.at = 0
+        f.top = 0
+        f.sift()
+    } catch { _ => f.note = "This folder cannot be read." }
+}
+
+fn Files.up(mut f: Files) needs { std.sys.Fs } {
+    let parent = std.path.parent(f.dir) ?? "/"
+    if parent == f.dir { return }
+    let name = std.path.file_name(f.dir) ?? ""
+    f.enter(parent)
+    f.find(name)
+}
+
+/// Reads the folder again, as something may have changed.
+fn Files.again(mut f: Files) needs { std.sys.Fs } {
+    let name = if f.chosen() is .Some(e) { e.name.clone() } else { "" }
+    let all = try { entries(f.dir)? } catch { _ => return }
+    if all == f.all { return }
+    f.all = move all
+    f.sift()
+    f.find(name)
+}
+
+fn Files.step(mut f: Files, by: i64) {
+    let to = f.at.to_i64() + by
+    f.at = std.num.clamp(to, 0, std.num.max(f.seen.len(), 1).to_i64() - 1).to_u64()
+}
+
+fn Files.press(mut f: Files, k: Key, now: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } {
+    let page = (std.num.max(f.rows, 4) - 3).to_i64()
+    f.note = ""
+    f.moved = now
+    if f.typing {
+        match k {
+            .Enter => f.typing = false
+            .Esc => { f.typing = false; f.filter = ""; f.sift() }
+            .Back => { f.filter = shorter(f.filter); f.sift() }
+            .Char { c } => { if c >= 32 && c < 127 { f.filter.push(std.text.from_utf8_slice([c]) ?? ""); f.sift() } }
+            .Up => f.step(-1)
+            .Down => f.step(1)
+            _ => {}
+        }
+        return
+    }
+    match k {
+        .Up => f.step(-1)
+        .Down => f.step(1)
+        .PageUp => f.step(0 - page)
+        .PageDown => f.step(page)
+        .Home => f.at = 0
+        .End => f.step(1_000_000_000)
+        .Wheel { down } => f.step(if down { 3 } else { -3 })
+        .Click { y, .. } => {
+            let to = f.top + y - std.num.min(y, 2)
+            if y < 2 || y >= f.rows || to >= f.seen.len() { return }
+            if to == f.at { f.open() } else { f.at = to }
+        }
+        .Left | .Back => f.up()
+        .Right | .Enter => f.open()
+        .Esc => { if f.filter.is_empty() { return }; f.filter = ""; f.sift() }
+        .Other => {}
+        .Char { c } => match c {
+            106 => f.step(1), 107 => f.step(-1), 103 => f.at = 0, 71 => f.step(1_000_000_000)
+            4 => f.step(page / 2), 21 => f.step(0 - page / 2)
+            104 => f.up(), 108 => f.open()
+            47 => { f.typing = true; f.filter = ""; f.sift() }
+            46 => {
+                let name = if f.chosen() is .Some(e) { e.name.clone() } else { "" }
+                f.hidden = !f.hidden
+                f.sift()
+                f.find(name)
+            }
+            74 => f.rolled += 5, 75 => f.rolled -= 5, 32 => f.rolled += 20
+            112 => {
+                f.preview = !f.preview
+                if f.preview { f.ask() } else { let _ = try std.sys.Fs.remove(f.control) }
+            }
+            113 | 3 => f.quit = true
+            _ => {}
+        }
+    }
+}
+
+/// Asks the window for the preview's tile.
+fn Files.ask(mut f: Files) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    f.told = ""
+    f.tell(false)
+    let axis = f.axis ?? (if f.cols >= WIDE_COLS { Axis.Right } else { Axis.Down })
+    let _ = try post(f.mailbox, Beside { axis, control: f.control.clone() }.note())
+}
+
+/// Tells the preview what to show. `away`: nothing, while the file itself is open.
+fn Files.tell(mut f: Files, away: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !f.preview { return }
+    let file = if away { "" } else if f.chosen() is .Some(e) { std.path.join(f.dir, e.name) } else { "" }
+    let note = Order { file, rolled: f.rolled, owner: std.sys.Process.pid().to_u64(), path: std.sys.Env.var("PATH") ?? "" }.note()
+    if note == f.told { return }
+    f.told = note.clone()
+    let _ = try std.sys.Fs.write_atomic(f.control, std.bytes.of_str(note))
+}
+
+/// Opens what the bar is on: a folder in the list, a file with the program for it, in this tile.
+fn Files.open(mut f: Files) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } {
+    let .Some(e) = f.chosen() else { return }
+    let path = std.path.join(f.dir, e.name)
+    if e.folder { f.enter(path); return }
+    let me = (try std.sys.Process.self_path()).unwrap_or("afna")
+    let argv: Vec<str> = match look_of(e.name) {
+        .Film | .Still => [me, "play", path]
+        .Page => [me, "web", path]
+        .Scene => { let _ = try post(f.mailbox, path); return }
+        _ => {
+            if !is_text(path) { f.note = "${fitted(e.name, 30).trim()} is not a text"; return }
+            if find_program("markblood") is .Some(mb) { [mb, path] } else { ["/usr/bin/less", path] }
+        }
+    }
+    f.tell(true)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(LEAVE))
+    let ok = in_terminal(argv, f.dir)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(ENTER))
+    f.again()
+    if !ok { f.note = "${std.path.file_name(argv[0]) ?? "The program"} ended with an error" }
+}
+
+fn Files.draw(mut f: Files) -> str {
+    let body = std.num.max(f.rows, 3) - 2
+    if f.at < f.top { f.top = f.at }
+    if f.at >= f.top + body { f.top = f.at + 1 - body }
+    let out = "\x1b[?2026h\x1b[H\x1b[0;1m${fitted(" ${tail_of(f.dir, f.cols - 2)}", f.cols)}\x1b[0m"
+    for row in 0..body {
+        out.push("\x1b[${row + 2};1H")
+        let i = f.top + row
+        if i >= f.seen.len() {
+            out.push("\x1b[0m\x1b[K")
+            if row == 0 { out.push("\x1b[2m  nothing here") }
+            continue
+        }
+        let e = f.all[f.seen[i]].clone()
+        let size = if e.folder { "" } else { size_words(e.size) }
+        let wide = std.num.max(f.cols, 14) - 12
+        let ink = if i == f.at { "\x1b[0;1;38;2;255;255;255;48;2;204;0;0m" } else if e.folder { "\x1b[0;1;38;2;120;170;255m" } else { "\x1b[0m" }
+        let pad = fitted("", 10 - std.num.min(size.len(), 10))
+        out.push("$ink ${fitted(if e.folder { "${e.name}/" } else { e.name }, wide)}$pad$size ")
+        out.push(if f.cols >= 14 { "" } else { "\x1b[K" })
+    }
+    let foot = if f.typing { " /${f.filter}_" } else if !f.note.is_empty() { " ${f.note}" } else if !f.filter.is_empty() { " /${f.filter}  (esc: all)" } else { " $HINTS" }
+    out.push("\x1b[${f.rows};1H\x1b[0;2m${fitted(foot, f.cols)}\x1b[0m\x1b[?2026l")
+    out
+}
+
+const ENTER: str = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"
+const LEAVE: str = "\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[0m\x1b[?25h\x1b[?1049l"
+
+/// A text without its last letter.
+fn shorter(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return "" }
+    s[0..s.floor_char_boundary(n - 1)].clone()
+}
+
+/// Rows and columns of the terminal.
+fn terminal_size() -> (u64, u64) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(1)
+    let (rows, cols) = try { let w = std.sys.Tty.winsize(fd)?; (w.rows.to_u64(), w.cols.to_u64()) } catch { _ => (24u64, 80u64) }
+    let _ = std.os.into_raw(move fd)
+    (std.num.max(rows, 3), std.num.max(cols, 4))
+}
+
+/// Gives the terminal to the words after it. It goes by its own name: a Mac cannot wait for keys from /dev/tty.
+const HAND_OVER: str = r#"t=/dev/$(ps -o tty= -p $$ | tr -d ' '); s=$(stty -g <"$t"); stty sane <"$t"; "$@" <"$t" >"$t" 2>"$t"; e=$?; stty "$s" <"$t"; exit $e"#
+
+/// Runs a program that has the terminal to itself, and waits for it. The terminal is as it was when it ends.
+fn in_terminal(argv: [str], dir: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", HAND_OVER.clone(), "afna"]
+    for a in argv { cmd.args.push(a.clone()) }
+    std.sys.in_dir(mut cmd, dir)
+    try { let _ = std.sys.Process.run(cmd)?; true } catch { _ => false }
+}
+
+/// Whether a file looks like text: there is no zero in its first part.
+fn is_text(path: str) -> bool needs { std.sys.Fs } {
+    let head = head_of(path, 8192)
+    for c in head { if c == 0 { return false } }
+    true
+}
+
+/// The first part of a file.
+fn head_of(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let got = std.bytes.Bytes.new()
+        let read = try std.sys.Fs.read_at(fd, 0, most, mut got)
+        std.sys.Fs.close(move fd)?
+        let _ = read?
+        got.into_vec()
+    } catch { _ => [] }
+}
+
+/// The list, until it is left. 255: this is not a shell inside Afenestra.
+pub fn run_files(given: [str]) -> u8 needs { std.sys.Host } {
+    let (axis, name): (Option<Axis>, str) = (.None, "")
+    for a in given {
+        if a == "--below" { axis = .Some(.Down) } else if a == "--beside" { axis = .Some(.Right) }
+        else if a.starts_with("-") || !name.is_empty() { std.sys.Stdio.eprintln(FILES_HELP); return 2 }
+        else { name = a.clone() }
+    }
+    let dir = (try std.sys.Fs.resolve(if name.is_empty() { "." } else { name })).unwrap_or(name.clone())
+    if (try std.sys.Fs.list(dir)) is .Err(_) { std.sys.Stdio.eprintln("afna: $dir is not a folder that can be read"); return 1 }
+    let .Some(mailbox) = std.sys.Env.var(MAILBOX) else { return 255 }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { std.sys.Stdio.eprintln("afna: files needs a terminal"); return 1 }
+    let f = Files { dir: dir.clone(), axis, control: "$mailbox.files-${std.sys.Process.pid()}", mailbox }
+    f.enter(dir)
+    let fd = std.os.from_raw(0)
+    let raw = try std.sys.Tty.raw_mode(fd)
+    let code: u8 = 0
+    match move raw {
+        .Err(_) => code = 1
+        .Ok(was) => {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(ENTER))
+            let _ = try attend_list(mut f)
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(LEAVE))
+            let _ = try std.sys.Tty.restore(fd, was)
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    let _ = try std.sys.Fs.remove(f.control)
+    code
+}
+
+fn attend_list(mut f: Files) needs { std.sys.Host } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let input: Vec<u8> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let (rows, cols) = terminal_size()
+    f.rows = rows
+    f.cols = cols
+    f.ask()
+    let drawn = ""
+    let asked = std.sys.Clock.now()
+    while !f.quit {
+        let (rows, cols) = terminal_size()
+        f.rows = rows
+        f.cols = cols
+        let page = f.draw()
+        if page != drawn { std.sys.Stdio.write_out(std.bytes.of_str(page))?; drawn = page }
+        events = []
+        let got = std.sys.Poll.wait(mut poll, mut events, .Some(if input.is_empty() { 60_000_000 } else { 40_000_000 }))?
+        let now = std.sys.Clock.now()
+        if got > 0 {
+            let chunk = std.bytes.Bytes.new()
+            if std.sys.Stdio.read_in(mut chunk)? == 0 { break }
+            input.push_bytes(chunk)
+        } else if now - asked > 2_000_000_000 {
+            // Its tile may have been closed, and the folder may have changed.
+            asked = now
+            f.again()
+            if f.preview && !(std.sys.Fs.exists(f.control) ?? true) { f.preview = false }
+        }
+        let i: u64 = 0
+        while !f.quit {
+            let .Some(k) = next_key(input, mut i, got == 0) else { break }
+            f.press(k, now)
+            // What was drawn is gone when another program had the terminal.
+            if k == .Enter || k == .Right || k is .Click { .. } || k == (Key.Char { c: 108 }) { drawn = "" }
+        }
+        input.drop_front(i)
+        if now - f.moved >= CALM_KEY_NS { f.tell(false) }
+    }
+    std.sys.Poll.close(mut poll)?
+}

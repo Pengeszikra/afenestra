@@ -39,6 +39,8 @@ pub struct Tile {
     page: str = ""
     /// What `afna record` in its shell asks for.
     wish: Option<Wish> = .None
+    /// The preview `afna files` in its shell asks for.
+    beside: Option<Beside> = .None
     /// When it last refused to close.
     warned: u64 = 0
 }
@@ -77,12 +79,15 @@ fn shell_args(shell: str) -> Vec<str> {
     []
 }
 
-/// Starts the user's shell for a tile.
-fn start_shell(mailbox: str, cwd: str, size: vt.GridSize) -> ui.terminal.LocalSession
+/// Starts the user's shell for a tile, or the program `run` names.
+fn start_shell(mailbox: str, cwd: str, size: vt.GridSize, run: [str]) -> ui.terminal.LocalSession
 needs { std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
-    let args: Vec<str> = ["-c", START.clone(), shell.clone()]
-    for a in shell_args(shell) { args.push(a.clone()) }
+    let args: Vec<str> = ["-c", START.clone()]
+    if run.len > 0 { for a in run { args.push(a.clone()) } } else {
+        args.push(shell.clone())
+        for a in shell_args(shell) { args.push(a.clone()) }
+    }
     let env: Vec<(str, str)> = [("TERM_PROGRAM", "afna"), ("TERM_PROGRAM_VERSION", VERSION.clone()), (MAILBOX.clone(), mailbox.clone()), (RAY_OWNER.clone(), "${std.sys.Process.pid()}")]
     // The Finder starts programs without a language, and then a shell takes accented letters for bytes.
     if std.os.target() is .MacOs && std.sys.Env.var("LANG") is .None && std.sys.Env.var("LC_ALL") is .None && std.sys.Env.var("LC_CTYPE") is .None {
@@ -222,7 +227,7 @@ fn Tile.look_around(mut t: Tile, wide: u64, high: u64, now_ns: u64) needs { std.
             if t.rest.on() { t.rest.stop() }
             t.rest = Ray.guest(g, now_ns)
             t.page = ""
-        } else if Wish.read(note) is .Some(w) { t.wish = .Some(w) } else if !note.is_empty() { t.open(note, wide, high) }
+        } else if Wish.read(note) is .Some(w) { t.wish = .Some(w) } else if Beside.read(note) is .Some(x) { t.beside = .Some(x) } else if !note.is_empty() { t.open(note, wide, high) }
     }
     if !t.viewing || t.s.path.is_empty() { return }
     let now = stamp_of(t.s.path)

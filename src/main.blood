@@ -16,10 +16,16 @@ Afenestra: a terminal with tiles, where a tile can also show a 3D scene or a pro
 In a shell inside Afenestra the last three use that shell's tile, and the terminal is back when they end.
 Elsewhere they open a window. "afna open SCENE" and "afna run PROGRAM" say which one you mean.
 
-  afna play [--loop] FILE       watch a GIF or a movie in the tile
-  afna record gif|movie|FILE [--tile]
-                                record the window, or this tile, as an animated GIF or a movie
+  afna files [--below|--beside] [FOLDER]
+                                the files of a folder, and a preview of the chosen one in a tile of its own
+  afna play [--loop] [--mute] FILE
+                                watch a GIF or a movie, or see a picture, in the tile
+  afna record [TILE] gif|movie|FILE [--tile] [--duration SECONDS] [--fps N] [--output FILE]
+                                record the window, this tile, or a tile by its number (as Cmd+1 counts them),
+                                as an animated GIF or a movie
   afna record stop              end the recording
+  afna screenshot [TILE] [--tile] [--output FILE.png]
+                                a picture of the same
 
   afna install-app              (npm, macOS) put Afenestra.app into ~/Applications
   afna --version | --help
@@ -44,6 +50,11 @@ Keys on macOS (elsewhere)
   Shift+Cmd+R  (Ctrl+Shift+R)       record the window as a movie, and stop
   Cmd+.  (Ctrl+Shift+.)             send Ctrl+C to the tile's shell, which ends a program
 
+In the list of afna files
+  up, down, j, k     choose        Enter, l  open        h  the folder above
+  /                  filter        J, K      scroll the preview
+  p                  preview on, off         .  hidden files         q  quit
+
 On a web page
   Cmd+L  (Ctrl+L)                   type an address, or words to search for
   Cmd+[ and Cmd+]  (Ctrl)           back, forward
@@ -66,7 +77,7 @@ const WELCOME: str = r##"{"format":"3draft-scene","version":3,"name":"Afenestra"
 
 const TITLE_BAR_PT: f32 = 32.0
 const FRAME_NS: u64 = 8_000_000
-const WATCH_NS: u64 = 300_000_000
+const WATCH_NS: u64 = 120_000_000
 const REST_NS: u64 = 150_000_000
 const EVENTS: u64 = 64
 
@@ -154,14 +165,14 @@ struct Seed { base: str, metrics: ui.terminal.CellMetrics, icons: bool, plain: b
 
 /// Puts a shell in the place the tree already has for tile `id`.
 fn grow(
-    mut b: Board, mut shells: Vec<ui.terminal.LocalSession>, seed: Seed, id: u64, cwd: str, now: u64
+    mut b: Board, mut shells: Vec<ui.terminal.LocalSession>, seed: Seed, id: u64, cwd: str, run: [str], now: u64
 ) needs { std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let plan = b.tree.plan(b.room())
     let body = b.room()
     for p in plan.places { if p.id == id { body = inner(p.area, plan.places.len() > 1) } }
     let size = seed.metrics.grid_for(body.w, body.h)
     let mailbox = "${seed.base}-$id.open"
-    shells.push(start_shell(mailbox, cwd, size)?)
+    shells.push(start_shell(mailbox, cwd, size, run)?)
     b.tiles.push(Tile.new(id, mailbox, seed.metrics, size, seed.icons, seed.plain))
     b.focus = id
     b.zoom = false
@@ -183,6 +194,33 @@ needs { ui.WindowHost, std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
     b.arrange(now)
 }
 
+/// Ends the recording and takes its sign away.
+fn end_film(mut reel: Reel, mut b: Board, now: u64) -> Result<str, str> needs { MovieSys, std.sys.Fs } {
+    if !reel.on { return .Err("nothing is recorded") }
+    let ok = reel.stop(now)
+    b.sign = .None
+    b.arrange(now)
+    if ok { .Ok(reel.path.clone()) } else { .Err("the recording could not be finished: ${reel.path}") }
+}
+
+/// Opens the preview that the files in tile `from` ask for, beside them or below.
+fn open_beside(x: Beside, from: u64, mut b: Board, mut shells: Vec<ui.terminal.LocalSession>, mut seed: Seed, now: u64)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let .Some(i) = b.index(from) else { return }
+    let me = (try std.sys.Process.self_path()).unwrap_or("afna")
+    seed.next += 1
+    let new = seed.next
+    let focus = b.focus
+    b.tree.split(from, x.axis, new, 0.4)
+    if (try grow(mut b, mut shells, seed, new, "/", [me, PREVIEW.clone(), x.control.clone()], now)) is .Err(_) {
+        let _ = b.tree.close(new)
+        b.tiles[i].warn("The preview could not be started.")
+    }
+    // The keyboard stays where it was.
+    b.focus = focus
+    b.arrange(now)
+}
+
 /// Runs a window shortcut.
 fn perform(act: Act, mut b: Board, mut reel: Reel, mut shells: Vec<ui.terminal.LocalSession>, mut seed: Seed, mut sh: ui.Window, now: u64)
 needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.sys.Process } {
@@ -194,7 +232,7 @@ needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.F
             let from = b.focus
             b.tree.split(from, axis, new)
             let cwd = folder_of(b.tiles[i].mailbox) ?? std.sys.Env.var("HOME") ?? "/"
-            if (try grow(mut b, mut shells, seed, new, cwd, now)) is .Err(_) {
+            if (try grow(mut b, mut shells, seed, new, cwd, [], now)) is .Err(_) {
                 let _ = b.tree.close(new)
                 b.arrange(now)
                 b.tiles[i].warn("Another shell could not be started.")
@@ -203,7 +241,11 @@ needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.F
         }
         .Close => { if b.tiles[i].lets_go(now) { drop_tile(mut b, mut shells, i, mut sh, now) }; return }
         .Record { movie } => {
-            if reel.on { reel.stop(now) } else { reel.start(Wish { movie }, b.focus, b, scale_of(sh, false), now) }
+            let from = b.focus
+            if reel.on { let _ = end_film(mut reel, mut b, now) } else {
+                let got = reel.start(Wish { kind: if movie { .Movie } else { .Gif } }, from, false, mut b, scale_of(sh, false), now)
+                if got is .Err(why) { reel.tell("No recording: $why", now) }
+            }
             return
         }
         .Zoom => { b.zoom = !b.zoom; b.arrange(now); return }
@@ -244,7 +286,7 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Lib
     }
     let here = (try std.sys.Fs.resolve(".")).unwrap_or("/")
     let cwd = if here == "/" { std.sys.Env.var("HOME") ?? "/" } else { here }
-    if (try grow(mut b, mut shells, seed, 0, cwd, started)) is .Err(_) {
+    if (try grow(mut b, mut shells, seed, 0, cwd, [], started)) is .Err(_) {
         for s in move shells { let _ = s.kill_and_close() }
         std.sys.Stdio.eprintln("afna: your shell could not be started")
         return 1
@@ -259,6 +301,8 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Lib
     let rx = std.bytes.Bytes.with_capacity(65536)
     let hand = Hand {}
     let reel = Reel {}
+    let wishes: Vec<(u64, Wish)> = []
+    let asked: Vec<(u64, Beside)> = []
     let events = std.buf.filled(EVENTS, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
     let open = true
     let shown = false
@@ -278,13 +322,20 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Lib
             if look { b.tiles[i].look_around(wide, high, now) }
             b.tiles[i].admit(now)
             let wish = std.mem.replace(mut b.tiles[i].wish, .None)
-            if wish is .Some(w) {
-                let id = b.tiles[i].id
-                if !headless && (w.stop || reel.on) { reel.stop(now) }
-                if !headless && !w.stop { reel.start(w, id, b, scale_of(sh, false), now) }
-            }
+            if wish is .Some(w) { if !headless { wishes.push((b.tiles[i].id, w)) } }
+            let x = std.mem.replace(mut b.tiles[i].beside, .None)
+            if x is .Some(y) { asked.push((b.tiles[i].id, y)) }
             b.tiles[i].attend(mut sh)
         }
+        for (id, x) in std.mem.replace(mut asked, []) { if !headless { open_beside(x, id, mut b, mut shells, mut seed, now) } }
+        let later: Vec<(u64, Wish)> = []
+        for (id, w) in std.mem.replace(mut wishes, []) {
+            // A picture is taken of what is drawn next.
+            if w.kind == .Shot { later.push((id, w.clone())); continue }
+            let got = if w.kind == .Stop { end_film(mut reel, mut b, now) } else { reel.start(w, id, true, mut b, scale_of(sh, false), now) }
+            reply(w.reply, got)
+        }
+        wishes = move later
         if heard { busy_ns = now }
         b.settle(now)
         if headless {
@@ -326,6 +377,9 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Lib
         let dirty = false
         let words = reel.words(t)
         if words != b.recording { b.recording = words; dirty = true }
+        if b.flash_until > 0 && t >= b.flash_until { b.flash_until = 0; dirty = true }
+        // The sign of the picture before is not in the next one.
+        if !wishes.is_empty() { if b.flash_until > 0 { b.flash_until = 0 }; dirty = true }
         for i in 0..b.tiles.len() {
             if b.tiles[i].f.pane.has_pending_snapshot() { b.tiles[i].f.pane.flush_snapshot() }
             b.tiles[i].f.pane.tick(t, mut b.tiles[i].actions)
@@ -353,13 +407,20 @@ fn run(o: Options) -> u8 needs { ui.WindowHost, MovieSys, pty.PtySys, std.os.Lib
             drawn = t
             reel.fresh = true
         }
-        if reel.orphan(b) { reel.stop(t) }
+        if reel.orphan(b) || reel.expired(t) { let _ = end_film(mut reel, mut b, t) }
         if reel.due(t) { reel.shoot(b, sh, scale_of(sh, false), t) }
+        // It may have failed by itself.
+        if !reel.on && b.sign != .None { b.sign = .None; b.arrange(t) }
+        for (id, w) in std.mem.replace(mut wishes, []) {
+            let got = snap(w, id, mut b, sh, scale_of(sh, false), t)
+            reply(w.reply, got)
+            b.tiles[0].f.pane.dirty = true
+        }
         if named != b.title { named = b.title.clone(); let _ = sh.set_title(named) }
         let _ = sh.set_cursor(pointer_shape(b, hand))
         if !shown { sh.set_visible(true); shown = true }
     }
-    reel.stop(std.sys.Clock.now())
+    let _ = reel.stop(std.sys.Clock.now())
     if o.screenshot is .Some(path) {
         let t = std.sys.Clock.now()
         b.tiles[0].f.pane.flush_snapshot()
@@ -413,13 +474,23 @@ pub fn main() -> u8 {
             if std.sys.Env.var(MAILBOX) is .Some(_) { return run_web(given) }
             return run(Options { run: again("web", given) })
         }
-        if given.len > 0 && given[0] == "play" || given.len == 1 && is_film(given[0]) {
+        if given.len > 0 && given[0] == "play" || given.len == 1 && (is_film(given[0]) || is_picture(given[0])) {
             if given[0] == "play" { given = given[1..given.len] }
             std.sys.Process.ignore_sigpipe()
             let code = run_play(given)
             return if code == 255 { run(Options { run: again("play", given) }) } else { code }
         }
-        if given.len > 0 && given[0] == "record" { return send_wish(given[1..given.len], std.sys.Env.var(MAILBOX)) }
+        if given.len > 0 && given[0] == "record" { return send_wish(given[1..given.len], false, std.sys.Env.var(MAILBOX)) }
+        if given.len > 0 && given[0] == "screenshot" { return send_wish(given[1..given.len], true, std.sys.Env.var(MAILBOX)) }
+        if given.len > 0 && given[0] == "files" {
+            std.sys.Process.ignore_sigpipe()
+            let code = run_files(given[1..given.len])
+            return if code == 255 { run(Options { run: again("files", given[1..given.len]) }) } else { code }
+        }
+        if given.len == 2 && given[0] == PREVIEW {
+            std.sys.Process.ignore_sigpipe()
+            return run_preview(given[1])
+        }
         let named = given.len > 0 && given[0] == "run"
         if named { given = given[1..given.len] }
         let mailbox = std.sys.Env.var(MAILBOX)

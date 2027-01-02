@@ -10,10 +10,19 @@ extern service PlaySys {
     fn at() -> u64 = "afna_play_at";
     fn go(on: u64) = "afna_play_go";
     fn seek(ms: u64) = "afna_play_seek";
+    fn quiet() = "afna_play_quiet";
+    fn still_open(path: [u8], most: u64) -> i32 = "afna_still_open";
+    fn still_width() -> u64 = "afna_still_width";
+    fn still_height() -> u64 = "afna_still_height";
+    fn still_take(mut px: [u8]) -> i32 = "afna_still_take";
     fn picture(mut px: [u8], wait_ms: u64) -> i32 = "afna_play_picture";
 }
 
-const PLAY_HELP: str = "afna: play [--loop] FILE.gif|FILE.mp4"
+const PLAY_HELP: str = "afna: play [--loop] [--mute] FILE.gif|FILE.mp4|FILE.png"
+/// Pictures are made smaller than this, and small ones get an edge up to these sizes, or they would be blown up.
+const STILL_MOST: u64 = 2560
+const STILL_W: u64 = 640
+const STILL_H: u64 = 400
 /// How long the bar stays after a key.
 const BAR_NS: u64 = 1_500_000_000
 const GIF_CAPS: image.Caps = image.Caps { max_pixels: 67_108_864, max_chunks: 0xffff_ffff }
@@ -22,6 +31,30 @@ const GIF_CAPS: image.Caps = image.Caps { max_pixels: 67_108_864, max_chunks: 0x
 pub fn is_film(name: str) -> bool {
     for end in [".gif", ".mp4", ".mov", ".m4v"] { if name.lower().ends_with(end) { return true } }
     false
+}
+
+/// Whether a file name is one of a picture that stands still.
+pub fn is_picture(name: str) -> bool {
+    for end in [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".heic", ".heif", ".tif", ".tiff", ".ico", ".avif", ".qoi", ".ppm"] { if name.lower().ends_with(end) { return true } }
+    false
+}
+
+/// A picture in the middle of a page that is at least `least_w` by `least_h`. Behind what can be seen through there
+/// are grey squares.
+pub fn mounted(px: [u8], w: u64, h: u64, least_w: u64, least_h: u64) -> (Vec<u8>, u64, u64) {
+    let (out_w, out_h) = (std.num.max(w, least_w), std.num.max(h, least_h))
+    let (left, top) = ((out_w - w) / 2, (out_h - h) / 2)
+    let out: Vec<u8> = Vec.filled(out_w * out_h * 4, 0u8)
+    fill(mut out, out_w, Patch { x: 0, y: 0, w: out_w, h: out_h }, 15, 17, 21)
+    for y in 0..h {
+        for x in 0..w {
+            let (from, to) = ((y * w + x) * 4, ((y + top) * out_w + x + left) * 4)
+            let seen = px[from + 3].to_u32()
+            let under: u32 = if (x / 8 + y / 8) % 2 == 0 { 110 } else { 134 }
+            for c in 0..3u64 { out[to + c] = ((px[from + c].to_u32() * seen + under * (255 - seen)) / 255).to_u8() }
+        }
+    }
+    (move out, out_w, out_h)
 }
 
 /// How long the colour table is that a byte of flags speaks of.
@@ -74,6 +107,7 @@ pub fn stride_of(long: u64) -> u64 { std.num.clamp(long / 10, 200, 5000) }
 struct Film {
     dir: str
     movie: bool
+    still: bool = false
     again: bool
     w: u64
     h: u64
@@ -101,6 +135,7 @@ struct Film {
 }
 
 fn Film.open(dir: str, path: str, again: bool) -> Option<Film> needs { PlaySys, std.sys.Fs } {
+    if is_picture(path) { return Film.still(dir, path) }
     if !path.lower().ends_with(".gif") {
         if PlaySys.open(std.bytes.of_str(path)) != 1 { return .None }
         let (w, h) = (PlaySys.width(), PlaySys.height())
@@ -115,6 +150,26 @@ fn Film.open(dir: str, path: str, again: bool) -> Option<Film> needs { PlaySys, 
         let long = ends[ends.len() - 1]
         .Some(Film { dir: dir.clone(), movie: false, again, w, h, long, data: move data, ends: move ends, reader: [move reader] })
     } catch { _ => .None }
+}
+
+/// The system reads the pictures; what it does not know, Blood may.
+fn Film.still(dir: str, path: str) -> Option<Film> needs { PlaySys, std.sys.Fs } {
+    let (px, w, h): (Vec<u8>, u64, u64) = ([], 0, 0)
+    if PlaySys.still_open(std.bytes.of_str(path), STILL_MOST) == 1 {
+        w = PlaySys.still_width()
+        h = PlaySys.still_height()
+        px = Vec.filled(w * h * 4, 0u8)
+        if PlaySys.still_take(mut px) != 1 { return .None }
+    } else {
+        let read: Option<image.Image> = try { .Some(image.decode(std.sys.Fs.read(path)?, GIF_CAPS)?) } catch { _ => .None }
+        let .Some(got) = move read else { return .None }
+        if got.w > 8192 || got.h > 8192 { return .None }
+        w = got.w.to_u64()
+        h = got.h.to_u64()
+        px = got.pixels.clone()
+    }
+    let (page, page_w, page_h) = mounted(px, w, h, STILL_W, STILL_H)
+    .Some(Film { dir: dir.clone(), movie: false, still: true, again: false, w: page_w, h: page_h, long: 1, px: move page, fresh: true })
 }
 
 /// Reads a GIF up to picture `k`. Each builds on the one before, so the way back starts at the front.
@@ -158,6 +213,10 @@ fn Film.obey(mut f: Film, line: str, now: u64) needs { PlaySys } {
     let inside = line[1..line.len].clone().replace("]", "").clone()
     for p in inside.split(",") { n.push((std.num.parse_f64(p) ?? 0.0).to_i32()) }
     if n[0] == 11 { f.quit = true; return }
+    if f.still {
+        if n[0] == 5 && n.len() == 5 && (n[2] == 41 || n[1] == 113) { f.quit = true }
+        return
+    }
     if n[0] == 2 && n.len() == 6 && n[4] == 1 {
         let y = n[2].to_i64()
         if (f.barred || f.paused) && y >= f.h.to_i64() - 3 * thick(f.h).to_i64() {
@@ -180,6 +239,7 @@ fn Film.obey(mut f: Film, line: str, now: u64) needs { PlaySys } {
 
 /// Lets the time pass, and gets the picture that belongs to it. False when the film cannot be read.
 fn Film.step(mut f: Film, now: u64) -> bool needs { PlaySys, std.sys.Clock } {
+    if f.still { std.sys.Clock.sleep(std.time.millis(20)); return true }
     if f.movie {
         let got = PlaySys.picture(mut f.px, 8)
         if got < 0 { return false }
@@ -254,9 +314,10 @@ fn Film.show(mut f: Film, now: u64) needs { std.sys.Fs } fails { std.sys.IoError
 
 /// Plays a file in the tile of this shell until it is over.
 pub fn run_play(given: [str]) -> u8 needs { PlaySys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let (again, name) = (false, "")
+    let (again, mute, name) = (false, false, "")
     for a in given {
         if a == "--loop" { again = true }
+        else if a == "--mute" { mute = true }
         else if a.starts_with("-") || !name.is_empty() { std.sys.Stdio.eprintln(PLAY_HELP); return 2 }
         else { name = a.clone() }
     }
@@ -268,12 +329,13 @@ pub fn run_play(given: [str]) -> u8 needs { PlaySys, std.sys.Env, std.sys.Fs, st
     let owner = std.num.parse_u64(std.sys.Env.var(RAY_OWNER) ?? "") ?? 0
     let opened = Film.open("", path, again)
     let .Some(f) = move opened else {
-        let why = if std.os.target() is .MacOs || path.lower().ends_with(".gif") { "cannot be played" } else { "movies play only on macOS so far" }
+        let why = if std.os.target() is .MacOs || !is_film(path) || path.lower().ends_with(".gif") { "cannot be played" } else { "movies play only on macOS so far" }
         std.sys.Stdio.eprintln("afna: $name: $why")
         return 1
     }
     let .Some(guest) = claim(RUN_NOTE, std.path.file_name(path) ?? "film") else { return 1 }
     f.dir = guest.dir.clone()
+    if mute && f.movie { PlaySys.quiet() }
     let code: u8 = 0
     // When Afenestra has closed the tile, the folder is gone, and nobody needs to hear of it.
     try { code = attend_film(mut f, owner)? } catch { _ => {} }

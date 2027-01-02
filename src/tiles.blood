@@ -60,12 +60,12 @@ fn Tree.put(mut t: Tree, k: Knot) -> u64 {
     t.knots.len() - 1
 }
 
-/// Gives half of tile `id` to a new tile.
-pub fn Tree.split(mut t: Tree, id: u64, axis: Axis, new: u64) {
+/// Gives half of tile `id` to a new tile. `keep` is the share it keeps.
+pub fn Tree.split(mut t: Tree, id: u64, axis: Axis, new: u64, keep: f32 = 0.5) {
     let .Some(at) = t.find(id) else { return }
     let a = t.put(Knot { up: at, part: .Leaf { id } })
     let b = t.put(Knot { up: at, part: .Leaf { id: new } })
-    t.knots[at] = Knot { part: .Fork { axis, ratio: 0.5, a, b }, ..t.knots[at] }
+    t.knots[at] = Knot { part: .Fork { axis, ratio: keep, a, b }, ..t.knots[at] }
 }
 
 /// Takes a tile out. Returns the tile that was next to it, or nothing for the last one, which stays.

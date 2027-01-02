@@ -66,6 +66,8 @@ void afna_play_seek(uint64_t ms) {
   [player seekToTime:CMTimeMake((int64_t)ms, 1000) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
 }
 
+void afna_play_quiet(void) { player.muted = YES; }
+
 /* Waits a moment, then puts a new picture into `px` as RGBA. 1: there is one, 0: there is none, 2: the movie is over,
  * -1: it cannot be played. */
 int32_t afna_play_picture(uint8_t *px, size_t len, uint64_t wait_ms) {

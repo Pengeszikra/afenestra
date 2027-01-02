@@ -16,38 +16,116 @@ const MOVIE_NS: u64 = 33_000_000
 /// How long the title bar tells where the recording went.
 const NOTICE_NS: u64 = 8_000_000_000
 
-/// What `afna record` asks for. Without a file it gets a name in the Movies folder.
-@derive(Eq, Show)
-pub struct Wish { movie: bool = false, one: bool = false, stop: bool = false, file: str = "" }
+/// How long the sign of a screenshot stays.
+const FLASH_NS: u64 = 1_500_000_000
+/// The longest recording that can be asked for.
+const MAX_SECONDS: f64 = 86400.0
+const RECORD_HELP: str = "afna: record [TILE] gif|movie|FILE.gif|FILE.mp4 [--tile] [--duration SECONDS] [--fps N] [--output FILE], or record stop"
+const SHOT_HELP: str = "afna: screenshot [TILE] [--tile] [--output FILE.png]"
 
-/// The words after `afna record`.
-pub fn Wish.parse(args: [str]) -> Wish fails { BadUsage } {
-    let w = Wish {}
-    let named = false
-    for a in args {
-        if a == "--tile" { w.one = true; continue }
+/// What is to be seen: the whole window, the tile of the shell that asks, or a tile by its number, as Cmd+1 counts them.
+@derive(Copy, Eq, Show)
+pub enum Which { All, Own, Nth { n: u64 } }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Gif, Movie, Shot, Stop }
+
+/// What `afna record` and `afna screenshot` ask for. Without a file it gets a name of its own.
+@derive(Eq, Show)
+pub struct Wish {
+    kind: Kind = .Gif
+    which: Which = .All
+    /// 0: until it is stopped.
+    ms: u64 = 0
+    /// 0: what suits the kind.
+    fps: u64 = 0
+    file: str = ""
+    /// The file the answer goes to.
+    reply: str = ""
+}
+
+/// What is recorded now, for the red sign over it.
+@derive(Copy, Eq, Show)
+pub enum Sign { None, All, One { id: u64 } }
+
+/// The kind of film a file name asks for.
+fn film_kind(name: str) -> Kind fails { BadUsage } {
+    let low = name.lower()
+    if low.ends_with(".mp4") { return .Movie }
+    if !low.ends_with(".gif") { fail BadUsage { why: "a recording is a .gif or an .mp4 file" } }
+    .Gif
+}
+
+fn number(word: str, name: str, low: f64, high: f64) -> f64 fails { BadUsage } {
+    let n = std.num.parse_f64(word) ?? -1.0
+    if !(n >= low && n <= high) { fail BadUsage { why: "$name takes a number from $low to $high" } }
+    n
+}
+
+/// The words after `afna record`, or after `afna screenshot`.
+pub fn Wish.parse(args: [str], shot: bool = false) -> Wish fails { BadUsage } {
+    let w = Wish { kind: if shot { .Shot } else { .Gif } }
+    let (named, i) = (shot, 0u64)
+    while i < args.len {
+        let a = args[i].clone()
+        i += 1
+        if a == "--tile" {
+            if w.which is .Nth { .. } { fail BadUsage { why: "--tile is this tile; a number is another one" } }
+            w.which = .Own
+            continue
+        }
+        if a == "--output" || !shot && (a == "--duration" || a == "--fps") {
+            if i >= args.len { fail BadUsage { why: "$a needs a value" } }
+            let v = args[i].clone()
+            i += 1
+            if a == "--duration" { w.ms = (number(v, a, 0.1, MAX_SECONDS)? * 1000.0).to_u64() }
+            else if a == "--fps" { w.fps = number(v, a, 1.0, 60.0)?.to_u64() }
+            else {
+                if !w.file.is_empty() { fail BadUsage { why: "there is one file" } }
+                if shot { if !v.lower().ends_with(".png") { fail BadUsage { why: "a screenshot is a .png file" } } }
+                else {
+                    let k = film_kind(v)?
+                    if named && k != w.kind { fail BadUsage { why: "$v does not fit the kind" } }
+                    w.kind = k
+                }
+                named = true
+                w.file = v
+            }
+            continue
+        }
         if a.starts_with("-") { fail BadUsage { why: "unknown option $a" } }
-        if named { fail BadUsage { why: "record takes one file" } }
+        let n = std.num.parse_u64(a) ?? 0
+        if n > 0 {
+            if w.which != .All { fail BadUsage { why: "one tile at a time" } }
+            w.which = .Nth { n }
+            continue
+        }
+        if shot { fail BadUsage { why: "a screenshot takes the number of a tile" } }
+        if named && !(w.file.ends_with(".gif") && a == "gif" || w.file.ends_with(".mp4") && a == "movie") { fail BadUsage { why: "record takes one file" } }
         named = true
-        if a == "stop" { w.stop = true } else if a == "movie" { w.movie = true } else if a != "gif" {
-            w.movie = a.ends_with(".mp4")
-            if !w.movie && !a.ends_with(".gif") { fail BadUsage { why: "a recording is a .gif or an .mp4 file" } }
+        if a == "stop" { w.kind = .Stop } else if a == "movie" { w.kind = .Movie } else if a != "gif" {
+            w.kind = film_kind(a)?
             w.file = a.clone()
         }
     }
     if !named { fail BadUsage { why: "record needs gif, movie, a file name or stop" } }
+    if w.kind == .Stop && (args.len != 1) { fail BadUsage { why: "stop stands alone" } }
     w
 }
 
 pub fn Wish.note(w: Wish) -> str {
-    "$RECORD_NOTE\n${if w.stop { "stop" } else if w.movie { "movie" } else { "gif" }}\n${if w.one { "tile" } else { "all" }}\n${w.file}"
+    let kind = match w.kind { .Gif => "gif", .Movie => "movie", .Shot => "shot", .Stop => "stop" }
+    let which = match w.which { .All => "all", .Own => "own", .Nth { n } => "$n" }
+    "$RECORD_NOTE\n$kind\n$which\n${w.ms}\n${w.fps}\n${w.file}\n${w.reply}"
 }
 
 pub fn Wish.read(note: str) -> Option<Wish> {
     let p: Vec<str> = []
     for part in note.split("\n") { p.push(part.clone()) }
-    if p.len() != 4 || p[0] != RECORD_NOTE { return .None }
-    .Some(Wish { movie: p[1] == "movie", stop: p[1] == "stop", one: p[2] == "tile", file: p[3].clone() })
+    if p.len() != 7 || p[0] != RECORD_NOTE { return .None }
+    let kind: Kind = if p[1] == "gif" { .Gif } else if p[1] == "movie" { .Movie } else if p[1] == "shot" { .Shot } else { .Stop }
+    let which: Which = if p[2] == "all" { .All } else if p[2] == "own" { .Own } else { .Nth { n: std.num.parse_u64(p[2]) ?? 0 } }
+    .Some(Wish { kind, which, ms: std.num.parse_u64(p[3]) ?? 0, fps: std.num.parse_u64(p[4]) ?? 0, file: p[5].clone(), reply: p[6].clone() })
 }
 
 /// The recording that runs, if one does.
@@ -58,6 +136,11 @@ pub struct Reel {
     /// Only this tile, or the whole window.
     tile: Option<u64> = .None
     since: u64 = 0
+    /// How long it goes on, or 0, and the time between two pictures.
+    lasts: u64 = 0
+    gap: u64 = GIF_NS
+    /// What the sign says about who asked.
+    about: str = ""
     looked: u64 = 0
     /// Something was drawn that is not in it yet.
     fresh: bool = false
@@ -76,12 +159,12 @@ pub struct Reel {
     until: u64 = 0
 }
 
-/// What the title bar says about it.
+/// What the title bar and the sign say about it.
 pub fn Reel.words(r: Reel, now: u64) -> str {
     if r.on {
         let s = (now - r.since) / 1_000_000_000
         let low = s % 60
-        return "REC ${if r.movie { "movie" } else { "GIF" }} ${s / 60}:${if low < 10 { "0" } else { "" }}$low"
+        return "REC ${if r.movie { "movie" } else { "GIF" }} ${s / 60}:${if low < 10 { "0" } else { "" }}$low${if r.about.is_empty() { "" } else { ", ${r.about}" }}"
     }
     if now < r.until { r.notice.clone() } else { "" }
 }
@@ -98,45 +181,121 @@ fn Reel.area(r: Reel, b: Board) -> Option<Area> {
     .None
 }
 
-/// A name of its own in the Movies folder, or at home.
-fn new_film(movie: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// A name of its own in the Movies or the Pictures folder, or at home.
+fn new_film(kind: Kind) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let home = std.sys.Env.var("HOME") ?? "/tmp"
-    let movies = std.path.join(home, "Movies")
+    let movies = std.path.join(home, if kind == .Shot { "Pictures" } else { "Movies" })
     let folder = if std.sys.Fs.exists(movies) ?? false { movies } else { home }
     let when = told("/bin/date", ["+%Y-%m-%d-%H%M%S"]).trim()
-    std.path.join(folder, "afna-$when.${if movie { "mp4" } else { "gif" }}")
+    std.path.join(folder, "afna-$when.${match kind { .Movie => "mp4", .Shot => "png", _ => "gif" }}")
 }
 
-/// Starts recording what tile `from` asks for.
-fn Reel.start(mut r: Reel, wish: Wish, from: u64, b: Board, scale: f32, now: u64) needs { MovieSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let tile: Option<u64> = if wish.one { .Some(from) } else { .None }
-    if !wish.movie {
-        // Pictures have too many colours for a GIF, and make it huge.
-        let (mine, others) = (true, true)
-        for t in b.tiles { if !t.f.hidden && t.f.front != .Terminal { if t.id == from { mine = false } else { others = false } } }
-        if !mine { r.tell("A GIF is for terminals. Record a movie of this tile.", now); return }
-        if !others { tile = .Some(from) }
+/// The tile a wish is about, or nothing for the whole window. Otherwise why it cannot be.
+fn Board.meant(b: Board, which: Which, from: u64) -> Result<Option<u64>, str> {
+    let id = match which {
+        .All => return .Ok(.None)
+        .Own => from
+        .Nth { n } => {
+            let many = b.plan.places.len()
+            if n == 0 || n > many { return .Err(if many == 1 { "there is only one tile" } else { "there are $many tiles, and no number $n" }) }
+            b.plan.places[n - 1].id
+        }
     }
+    for t in b.tiles { if t.id == id { return if t.f.hidden { .Err("that tile is behind the one that fills the window") } else { .Ok(.Some(id)) } } }
+    .Err("that tile is gone")
+}
+
+/// The number of a tile, as Cmd+1 counts them.
+fn Board.nth(b: Board, id: u64) -> u64 {
+    for i in 0..b.plan.places.len() { if b.plan.places[i].id == id { return i + 1 } }
+    0
+}
+
+/// Starts recording what tile `from` asks for: where the film goes, or why there is none.
+fn Reel.start(mut r: Reel, wish: Wish, from: u64, told_by_shell: bool, mut b: Board, scale: f32, now: u64) -> Result<str, str>
+needs { MovieSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if r.on { return .Err("a recording runs already: ${r.path}") }
+    let movie = wish.kind == .Movie
+    let tile = match b.meant(wish.which, from) { .Ok(t) => t, .Err(why) => return .Err(why.clone()) }
+    if !movie {
+        // Pictures have too many colours for a GIF, and make it huge.
+        let one = tile ?? from
+        let (mine, others) = (true, true)
+        for t in b.tiles { if !t.f.hidden && t.f.front != .Terminal { if t.id == one { mine = false } else { others = false } } }
+        if !mine { return .Err("a GIF is for terminals; record a movie of this tile") }
+        if !others { tile = .Some(one) }
+    }
+    // The sign takes its place first, so that the film shows the tile under it.
+    b.sign = if tile is .Some(id) { .One { id } } else { .All }
+    b.arrange(now)
+    let got = r.begin(wish, tile, b, scale, now)
+    if got is .Err(_) { b.sign = .None; b.arrange(now); return got }
+    r.about = ""
+    if told_by_shell && tile != .Some(from) { r.about = "asked by tile ${b.nth(from)}" }
+    got
+}
+
+fn Reel.begin(mut r: Reel, wish: Wish, tile: Option<u64>, b: Board, scale: f32, now: u64) -> Result<str, str>
+needs { MovieSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let movie = wish.kind == .Movie
     r.tile = tile
-    let .Some(a) = r.area(b) else { return }
+    let .Some(a) = r.area(b) else { return .Err("that tile cannot be seen") }
     // A GIF has one pixel a point, a movie all that the screen has.
-    let k: f32 = if wish.movie { scale } else { 1.0 }
+    let k: f32 = if movie { scale } else { 1.0 }
     r.w = (a.w * k).to_u64()
     r.h = (a.h * k).to_u64()
-    if wish.movie { r.w -= r.w % 2; r.h -= r.h % 2 }
-    if r.w < 16 || r.h < 16 { r.tell("The tile is too small to record.", now); return }
-    r.path = if wish.file.is_empty() { new_film(wish.movie) } else { wish.file.clone() }
-    let ok = if std.sys.Fs.exists(r.path) ?? true { false } else if wish.movie { MovieSys.open(std.bytes.of_str(r.path), r.w, r.h) == 1 } else {
+    if movie { r.w -= r.w % 2; r.h -= r.h % 2 }
+    if r.w < 16 || r.h < 16 { return .Err("the tile is too small to record") }
+    r.path = if wish.file.is_empty() { new_film(wish.kind) } else { wish.file.clone() }
+    let ok = if std.sys.Fs.exists(r.path) ?? true { false } else if movie { MovieSys.open(std.bytes.of_str(r.path), r.w, r.h) == 1 } else {
         try { std.sys.Fs.write(r.path, gif_head(r.w, r.h))?; true } catch { _ => false }
     }
-    if !ok { r.tell("${r.path} could not be made", now); return }
+    if !ok { return .Err("${r.path} could not be made") }
     r.on = true
-    r.movie = wish.movie
+    r.movie = movie
     r.since = now
+    r.lasts = wish.ms * 1_000_000
+    r.gap = if wish.fps > 0 { 1_000_000_000 / wish.fps } else if movie { MOVIE_NS } else { GIF_NS }
+    // A GIF counts in hundredths of a second, and two of them are the least.
+    if !movie { r.gap = std.num.max(r.gap, 20_000_000) }
     r.looked = 0
     r.fresh = true
     r.was = []
     r.now = []
+    .Ok(r.path.clone())
+}
+
+/// Whether it has run for as long as it was asked to.
+fn Reel.expired(r: Reel, now: u64) -> bool { r.on && r.lasts > 0 && now - r.since >= r.lasts }
+
+/// A picture of the window or of one tile, in full resolution, as it was last drawn.
+fn snap(wish: Wish, from: u64, mut b: Board, sh: ui.Window, scale: f32, now: u64) -> Result<str, str>
+needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tile = match b.meant(wish.which, from) { .Ok(t) => t, .Err(why) => return .Err(why.clone()) }
+    let a = b.room()
+    for t in b.tiles { if tile == .Some(t.id) { a = t.f.body } }
+    let (px_w, px_h) = (std.f32.round(b.w * scale).to_u64(), std.f32.round(b.h * scale).to_u64())
+    let raw: Vec<u8> = Vec.filled(px_w * px_h * 4, 0u8)
+    if sh.read_pixels(mut raw) != raw.len() { return .Err("the window could not be read; try again") }
+    let (x, y) = ((a.x * scale).to_u64(), (a.y * scale).to_u64())
+    let (w, h) = (std.num.min((a.w * scale).to_u64(), px_w - std.num.min(x, px_w)), std.num.min((a.h * scale).to_u64(), px_h - std.num.min(y, px_h)))
+    if w == 0 || h == 0 { return .Err("the tile is too small") }
+    let path = if wish.file.is_empty() { new_film(.Shot) } else { wish.file.clone() }
+    if std.sys.Fs.exists(path) ?? true { return .Err("$path is there already") }
+    try {
+        let pixels = shrunk(raw, px_w, Patch { x, y, w, h }, 1, w, h)
+        std.sys.Fs.write(path, image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels })?)?
+    } catch { _ => return .Err("$path could not be written") }
+    b.flash = a
+    b.flash_until = now + FLASH_NS
+    .Ok(path)
+}
+
+/// Tells the command in the shell how it went.
+fn reply(to: str, got: Result<str, str>) needs { std.sys.Fs } {
+    if to.is_empty() { return }
+    let words = match got { .Ok(w) => "ok\n$w", .Err(w) => "no\n$w" }
+    let _ = try std.sys.Fs.write_atomic(to, std.bytes.of_str(words))
 }
 
 /// Whether the tile it records has been closed.
@@ -148,7 +307,7 @@ fn Reel.orphan(r: Reel, b: Board) -> bool {
 }
 
 /// Whether it is time for a picture.
-fn Reel.due(r: Reel, now: u64) -> bool { r.on && r.fresh && now - r.looked >= (if r.movie { MOVIE_NS } else { GIF_NS }) }
+fn Reel.due(r: Reel, now: u64) -> bool { r.on && r.fresh && now - r.looked >= r.gap }
 
 /// Adds the window as it was last drawn.
 fn Reel.shoot(mut r: Reel, b: Board, sh: ui.Window, scale: f32, now: u64) needs { MovieSys, ui.WindowHost, std.sys.Fs } {
@@ -229,8 +388,8 @@ pub fn shrunk(raw: [u8], stride: u64, from: Patch, k: u64, w: u64, h: u64) -> Ve
 }
 
 /// Ends the recording. Its last picture stays for as long as it was seen.
-fn Reel.stop(mut r: Reel, now: u64) needs { MovieSys, std.sys.Fs } {
-    if !r.on { return }
+fn Reel.stop(mut r: Reel, now: u64) -> bool needs { MovieSys, std.sys.Fs } {
+    if !r.on { return false }
     let ok = if r.movie { MovieSys.close((now - r.since) / 1_000_000) == 1 } else {
         if !r.was.is_empty() { r.put(now) }
         r.on && added(r.path, [0x3bu8])
@@ -240,22 +399,39 @@ fn Reel.stop(mut r: Reel, now: u64) needs { MovieSys, std.sys.Fs } {
     r.was = []
     r.now = []
     r.tell(if ok { "Saved ${r.path}" } else { "The recording could not be finished: ${r.path}" }, now)
+    ok
 }
 
-/// `afna record`: leaves the wish for the Afenestra this shell runs in.
-fn send_wish(given: [str], mailbox: Option<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let parsed = try Wish.parse(given)
-    let .Ok(w) = move parsed else { std.sys.Stdio.eprintln("afna: record gif|movie|FILE.gif|FILE.mp4 [--tile], or record stop"); return 2 }
-    let .Some(box) = mailbox else { std.sys.Stdio.eprintln("afna: record works in a shell inside Afenestra. To start one: afna"); return 1 }
-    if w.movie && !(std.os.target() is .MacOs) { std.sys.Stdio.eprintln("afna: movies work only on macOS so far; record gif works here"); return 1 }
+/// `afna record` and `afna screenshot`: leaves the wish for the Afenestra this shell runs in, and waits for its answer.
+fn send_wish(given: [str], shot: bool, mailbox: Option<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let parsed = try Wish.parse(given, shot)
+    let w = match move parsed {
+        .Ok(w) => move w,
+        .Err(e) => { std.sys.Stdio.eprintln("afna: ${e.why}\n${if shot { SHOT_HELP } else { RECORD_HELP }}"); return 2 }
+    }
+    let .Some(box) = mailbox else { std.sys.Stdio.eprintln("afna: this works in a shell inside Afenestra. To start one: afna"); return 1 }
+    if w.kind == .Movie && !(std.os.target() is .MacOs) { std.sys.Stdio.eprintln("afna: movies work only on macOS so far; record gif works here"); return 1 }
+    w.reply = "$box.reply-${std.sys.Process.pid()}"
     try {
-        if !w.stop {
+        if w.kind != .Stop {
             let named = w.file.clone()
-            w.file = if named.is_empty() { new_film(w.movie) } else if named.starts_with("/") { named } else { std.path.join(std.sys.Fs.resolve(".")?, named) }
+            w.file = if named.is_empty() { new_film(w.kind) } else if named.starts_with("/") { named } else { std.path.join(std.sys.Fs.resolve(".")?, named) }
             if std.sys.Fs.exists(w.file)? { std.sys.Stdio.eprintln("afna: ${w.file} is there already"); return 1 }
         }
         post(box, w.note())?
-        if !w.stop { std.sys.Stdio.write_out("recording ${w.file}\nafna record stop ends it\n")? }
-        0
-    } catch { _ => { std.sys.Stdio.eprintln("afna: ${w.file} cannot be recorded"); 1 } }
+        // Finishing a long movie takes a moment.
+        for _ in 0..1000u64 {
+            if std.sys.Fs.exists(w.reply)? {
+                let got = try { std.sys.Fs.read_text(w.reply)? } catch { _ => "no\n" }
+                let _ = try std.sys.Fs.remove(w.reply)
+                let words = got[3..got.len].clone()
+                if !got.starts_with("ok") { std.sys.Stdio.eprintln("afna: $words"); return 1 }
+                std.sys.Stdio.write_out(if w.kind == .Gif || w.kind == .Movie { "recording $words\n${if w.ms > 0 { "" } else { "afna record stop ends it\n" }}" } else { "saved $words\n" })?
+                return 0
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        std.sys.Stdio.eprintln("afna: Afenestra has not answered. Start it again after an update.")
+        1
+    } catch { _ => { std.sys.Stdio.eprintln("afna: ${w.file} cannot be made"); 1 } }
 }

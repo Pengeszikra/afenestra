@@ -82,31 +82,76 @@ Drag the line between two tiles to resize them. A new tile starts in the folder 
 
 ### Recording
 
-Shift+Cmd+G starts an animated GIF and Shift+Cmd+R a movie; either of them ends it. The title bar shows that it runs,
-and afterwards where the file is: in `~/Movies`, or in the home folder if there is none. From a shell in a tile:
+Shift+Cmd+G starts an animated GIF and Shift+Cmd+R a movie; either of them ends it. The title bar says afterwards where
+the file is: in `~/Movies`, or in the home folder if there is none. From a shell in a tile:
 
 ```sh
 afna record gif            # the whole window, all its tiles
 afna record movie --tile   # only this tile
 afna record demo.mp4       # a file of your own: .gif or .mp4
+afna record 2 --duration 30 --output demo.mp4   # tile 2, for half a minute
+afna record 3 --fps 15 --output demo.gif
 afna record stop
+afna screenshot            # the window as a .png in ~/Pictures
+afna screenshot 4 --output preview.png
 ```
 
-- **GIF:** for terminals. It has one pixel a point, up to 12 pictures a second and 256 colours in each, and only what
+Tiles have the numbers that Cmd+1 to Cmd+9 go by: in reading order. The commands come back at once and say where the file
+goes, or why there is none, with an exit code for scripts. There is one recording at a time.
+
+**The red sign:** while something is recorded, a red strip with REC and the time lies over it: over the tile, or over all
+of them. Afenestra draws it outside the tile, so no program can cover it, and it is not in the film. When another tile asked
+for the recording, the strip says which one. The tile is a little lower meanwhile, so its text may move by a row. A
+screenshot shows a strip for a moment after it was taken.
+
+- **GIF:** for terminals. It has one pixel a point, 12 pictures a second (`--fps` up to 50) and 256 colours in each, and only what
   changed is stored, so it stays small. If other tiles show a program, a scene or a web page, only the tile with the
   keyboard is recorded; such a tile itself needs a movie.
-- **Movie:** everything a tile can show, in full resolution and up to 30 pictures a second, as an `.mp4` (H.264; HEVC for
+- **Movie:** everything a tile can show, in full resolution and 30 pictures a second (`--fps` up to 60), as an `.mp4` (H.264; HEVC for
   very large windows) that QuickTime and browsers play. It has no sound, and works only on macOS so far.
 
 Afenestra records its own drawing, so macOS asks for no permission, and neither the title bar nor other windows get into
 it. Anything a terminal shows does, passwords and addresses included: look at a recording before you share it. The size
 stays as it was at the start: when the window grows, the rest is cut off. Closing the window or the recorded tile saves it.
 
+### Files
+
+```sh
+afna files                 # this folder
+afna files --below ~/Movies
+```
+
+The list is text, in the tile of the shell. The file under the bar is shown in a second tile: right of the list in a wide
+tile, otherwise below (`--beside` and `--below` choose). The preview goes with the list.
+
+| File | Preview |
+| --- | --- |
+| code and other texts | coloured by [markblood](https://github.com/Pengeszikra/markblood) if it is installed, markdown drawn |
+| pictures: PNG, JPEG, WebP, HEIC, TIFF, BMP and more | by Afenestra (HEIC, TIFF, ICO and AVIF on macOS) |
+| GIFs and movies | by Afenestra, over and over, without sound |
+| HTML and SVG | in Blood Browser; the scripts of a page run as soon as the bar is on it |
+| folders | what is in them |
+
+| Key | |
+| --- | --- |
+| up, down, j, k, g, G, wheel | choose |
+| Enter, right, l | open: a folder in the list, a text in markblood, a film or a page in this tile, a scene in the editor |
+| left, h, Backspace | the folder above |
+| / | only names with these letters; Escape shows all again |
+| J, K, space | scroll the preview of a text; the wheel over it does too |
+| . | hidden files |
+| p | the preview, off and on |
+| q | quit |
+
+Texts over 1 MB are shown without colours, and only their start.
+
 ### Playing recordings
 
 ```sh
 afna play demo.mp4         # also without "play"
 afna play --loop demo.gif  # again and again
+afna play --mute demo.mp4  # without its sound
+afna play photo.jpg        # a picture, until q
 ```
 
 The film plays in the tile, and the terminal is back when it is over. Any `.gif` works, and on macOS any `.mp4`, `.mov` or

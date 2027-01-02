@@ -35,7 +35,7 @@ function main() {
   if (existsSync(native)) return ready(native);
   if (!existsSync(target)) {
     if (args[0] === '--help') {
-      console.log('Afenestra — afna [--view] [SCENE.3draft] | run PROGRAM | web URL | install-app\nFirst launch builds with Blood 0.0.25. Set AFNA_BIN to use an existing build.');
+      console.log('Afenestra — afna [--view] [SCENE.3draft] | run PROGRAM | web URL | files [FOLDER] | play FILE | record | screenshot | install-app\nFirst launch builds with Blood 0.0.25. Set AFNA_BIN to use an existing build.');
       return 0;
     }
     mkdirSync(cache, {recursive:true, mode:0o700});

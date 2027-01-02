@@ -476,10 +476,16 @@ test "a recording is made smaller by means, and what it lacks is black" {
 fn wish(args: [str]) -> Option<Wish> { try { .Some(Wish.parse(args)?) } catch { _ => .None } }
 
 test "what afna record understands" {
-    assert wish(["gif"]) == .Some(Wish {}) && wish(["movie", "--tile"]) == .Some(Wish { movie: true, one: true })
-    assert wish(["a b.mp4"]) == .Some(Wish { movie: true, file: "a b.mp4" }) && wish(["stop"]) == .Some(Wish { stop: true })
+    assert wish(["gif"]) == .Some(Wish {}) && wish(["movie", "--tile"]) == .Some(Wish { kind: .Movie, which: .Own })
+    assert wish(["a b.mp4"]) == .Some(Wish { kind: .Movie, file: "a b.mp4" }) && wish(["stop"]) == .Some(Wish { kind: .Stop })
+    assert wish(["2", "--duration", "30", "--output", "demo.mp4"]) == .Some(Wish { kind: .Movie, which: .Nth { n: 2 }, ms: 30000, file: "demo.mp4" })
+    assert wish(["3", "--fps", "15", "--output", "demo.gif"]) == .Some(Wish { which: .Nth { n: 3 }, fps: 15, file: "demo.gif" })
+    assert wish(["movie", "--output", "a.mp4"]) == .Some(Wish { kind: .Movie, file: "a.mp4" })
     assert wish([]) is .None && wish(["x.avi"]) is .None && wish(["gif", "movie"]) is .None && wish(["--what"]) is .None
-    for w in [Wish { movie: true, one: true, file: "/a b.mp4" }, Wish { stop: true }, Wish {}] { assert Wish.read(w.note()) == .Some(w.clone()) }
+    assert wish(["2"]) is .None && wish(["2", "3", "gif"]) is .None && wish(["2", "--tile", "gif"]) is .None && wish(["gif", "--fps"]) is .None
+    assert wish(["gif", "--fps", "0"]) is .None && wish(["gif", "--duration", "x"]) is .None && wish(["gif", "--output", "a.mp4"]) is .None
+    assert wish(["a.gif", "--output", "b.gif"]) is .None && wish(["stop", "--tile"]) is .None
+    for w in [Wish { kind: .Movie, which: .Own, file: "/a b.mp4", reply: "/r" }, Wish { kind: .Stop }, Wish {}, Wish { kind: .Shot, which: .Nth { n: 4 }, ms: 5, fps: 6 }] { assert Wish.read(w.note()) == .Some(w.clone()) }
     assert Wish.read("/a/scene.3draft") is .None
     assert act_of(103, 3u32, true) == .Some(.Record { movie: false }) && act_of(82, 3u32, false) == .Some(.Record { movie: true })
     assert act_of(114, 1u32, true) is .None
@@ -516,4 +522,54 @@ test "the bar shows how far a film is" {
     assert red_at(px, 7, 7) == 214u8 && red_at(px, 50, 50) == 9u8
     draw_bar(mut px, 100, 90, 5000, 0, false)
     assert red_at(px, 99, 89) == 204u8
+}
+
+fn shot(args: [str]) -> Option<Wish> { try { .Some(Wish.parse(args, true)?) } catch { _ => .None } }
+
+test "what afna screenshot understands" {
+    assert shot([]) == .Some(Wish { kind: .Shot }) && shot(["--tile"]) == .Some(Wish { kind: .Shot, which: .Own })
+    assert shot(["4", "--output", "preview.png"]) == .Some(Wish { kind: .Shot, which: .Nth { n: 4 }, file: "preview.png" })
+    assert shot(["a.png"]) is .None && shot(["--output", "a.gif"]) is .None && shot(["--fps", "3"]) is .None
+}
+
+test "the sign takes its room above what is recorded" {
+    let a = Area { x: 10.0, y: 20.0, w: 300.0, h: 200.0 }
+    assert inner(a, false) == a
+    assert inner(a, true, false, true) == (Area { x: 10.0, y: 40.0, w: 300.0, h: 180.0 })
+    let b = Board.new(400.0, 300.0, 32.0)
+    assert b.room() == (Area { x: 0.0, y: 32.0, w: 400.0, h: 268.0 })
+    b.sign = .All
+    assert b.room() == (Area { x: 0.0, y: 50.0, w: 400.0, h: 250.0 })
+}
+
+test "the list asks for a preview, and tells it what to show" {
+    for axis in [Axis.Right, Axis.Down] { let x = Beside { axis, control: "/t/c" }; assert Beside.read(x.note()) == .Some(x.clone()) }
+    assert Beside.read("beside\nright\nc") is .None && Beside.read("/a.3draft") is .None
+    let o = Order { file: "/a b/c.png", rolled: -5, owner: 77, path: "/bin:/usr/bin" }
+    assert Order.read(o.note()) == .Some(o.clone()) && Order.read("x") is .None
+    assert look_of("A.HTML") == .Page && look_of("a.jpeg") == .Still && look_of("a.gif") == .Film && look_of("a.blood") == .Text && look_of("x.3draft") == .Scene
+}
+
+test "names fit their cells and cannot command the terminal" {
+    assert fitted("abc", 5) == "abc  " && fitted("abcdef", 4) == "abc\u{2026}" && fitted("a\x1b[2J", 5) == "a?[2J"
+    assert fitted("a\u{301}b", 3) == "a\u{301}b " && fitted("\u{6f22}\u{5b57}", 3) == "\u{6f22}\u{2026}" && fitted("ab", 0) == ""
+    assert tail_of("/a/bcd", 9) == "/a/bcd" && tail_of("/a/b\u{e1}d", 4) == "\u{2026}b\u{e1}d" && tail_of("/a/bcd", 6) == "/a/bcd"
+    assert size_words(999) == "999 B" && size_words(1500) == "1.5 kB" && size_words(23_400_000) == "23 MB"
+}
+
+test "keys of the list" {
+    let b = std.bytes.of_str("j\x1b[A\x1b[6~\x1b[<0;12;7M\x1b[<65;1;1M\r\x1b")
+    let i: u64 = 0
+    for k in [Key.Char { c: 106 }, .Up, .PageDown, .Click { x: 12, y: 7 }, .Wheel { down: true }, .Enter] { assert next_key(b, mut i, false) == .Some(k) }
+    assert next_key(b, mut i, false) is .None && next_key(b, mut i, true) == .Some(.Esc)
+}
+
+test "a coloured text keeps its colours from row to row, and nothing else of its own" {
+    assert rows_of("\x1b[0m\x1b[1ma\nb\x1b[0m\n\x1b[2Jc\r\n") == ["\x1b[0m\x1b[1ma", "\x1b[0m\x1b[1mb\x1b[0m", "\x1b[0m?[2Jc"]
+}
+
+test "a small picture gets an edge, and squares behind what is clear" {
+    let (px, w, h) = mounted([200u8, 0u8, 0u8, 255u8, 200u8, 0u8, 0u8, 0u8], 2, 1, 4, 3)
+    assert w == 4 && h == 3 && px.len() == 48
+    assert px[20..28] == [200u8, 0u8, 0u8, 255u8, 110u8, 110u8, 110u8, 255u8] && px[0] == 15u8
 }

@@ -16,6 +16,10 @@ pub struct Board {
     title: str = "Afenestra"
     /// What the title bar says instead while there is a recording.
     recording: str = ""
+    /// What is recorded, and the part that was just photographed.
+    sign: Sign = .None
+    flash: Area = NOWHERE
+    flash_until: u64 = 0
     /// Whether the window has the keyboard.
     active: bool = true
     todo: Vec<Act> = []
@@ -27,7 +31,10 @@ pub fn Board.new(w: f32, h: f32, top: f32) -> Board {
     b
 }
 
-fn Board.room(b: Board) -> Area { Area { x: 0.0, y: b.top, w: b.w, h: std.f32.max(b.h - b.top, 0.0) } }
+fn Board.room(b: Board) -> Area {
+    let top = b.top + (if b.sign == .All { SIGN_PT } else { 0.0 })
+    Area { x: 0.0, y: top, w: b.w, h: std.f32.max(b.h - top, 0.0) }
+}
 
 fn Board.index(b: Board, id: u64) -> Option<u64> {
     for i in 0..b.tiles.len() { if b.tiles[i].id == id { return .Some(i) } }
@@ -52,7 +59,7 @@ fn Board.arrange(mut b: Board, now: u64) {
         if b.tiles[i].f.hidden { continue }
         let area = b.room()
         if !b.zoom { for p in b.plan.places { if p.id == id { area = p.area } } }
-        let body = inner(area, marked, b.tiles[i].f.addr.on)
+        let body = inner(area, marked, b.tiles[i].f.addr.on, b.sign == (Sign.One { id }))
         b.tiles[i].f.area = area
         if body == b.tiles[i].f.body { continue }
         b.tiles[i].f.body = body
