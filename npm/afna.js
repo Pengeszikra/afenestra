@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { version } from './index.js';
 import { installApp } from './app.js';
+import { ensureGuest } from './guest.js';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
@@ -24,10 +25,14 @@ function run(command, argv, cwd) {
 
 function main() {
   if (args[0] === '--version') { console.log('afna', version); return 0; }
+  // Graphical programs need a library beside the program. Without SDL2 all the rest works, so it is not waited for:
+  // afna says what is missing when such a program is started.
+  const ready = native => { if (process.platform === 'darwin') ensureGuest(root, dirname(native)); return start(native); };
   // The app is made of the program that afna would start.
   const start = args[0] === 'install-app' ? native => installApp(native, root) : native => run(native, args);
   const native = process.env.AFNA_BIN || join(root, 'build', 'afna');
-  if (process.env.AFNA_BIN || existsSync(native)) return start(native);
+  if (process.env.AFNA_BIN) return start(native);
+  if (existsSync(native)) return ready(native);
   if (!existsSync(target)) {
     if (args[0] === '--help') {
       console.log('Afenestra — afna [--view] [SCENE.3draft] | run PROGRAM | web URL | install-app\nFirst launch builds with Blood 0.0.25. Set AFNA_BIN to use an existing build.');
@@ -45,6 +50,6 @@ function main() {
       if (!existsSync(target)) renameSync(tmp, dirname(dirname(target)));
     } finally { rmSync(tmp,{recursive:true,force:true}); }
   }
-  return start(target);
+  return ready(target);
 }
 process.exitCode = main();

@@ -82,7 +82,7 @@ test('install-app makes a signed app, replaces its own and nothing else', {skip:
   const folder = mkdtempSync(join(tmpdir(), 'afna-app-'));
   try {
     const make = ray => makeApp({native: '/usr/bin/true', root, folder, ray});
-    const app = make('/some/bloo3D-ray');
+    const {app, noGuest} = make('/some/bloo3D-ray');
     const inside = path => join(app, 'Contents', path);
     assert.equal(readFileSync(inside('Resources/bloo3d-ray'), 'utf8'), '/some/bloo3D-ray\n');
     const plist = JSON.parse(spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', inside('Info.plist')], {encoding: 'utf8'}).stdout);
@@ -91,11 +91,34 @@ test('install-app makes a signed app, replaces its own and nothing else', {skip:
     assert.ok(existsSync(inside('MacOS/' + plist.CFBundleExecutable)));
     assert.ok(existsSync(inside('Resources/' + plist.CFBundleIconFile + '.icns')));
     assert.equal(spawnSync('/usr/bin/codesign', ['--verify', '--strict', app]).status, 0);
+    assert.equal(existsSync(inside('MacOS/afna-guest.dylib')), noGuest === '');
     make('');
     assert.ok(!existsSync(inside('Resources/bloo3d-ray')));
     assert.deepEqual(readdirSync(folder), ['Afenestra.app']);
     writeFileSync(inside('Info.plist'), 'another app');
     assert.throws(() => make(''), /something else/);
     assert.equal(readFileSync(inside('Info.plist'), 'utf8'), 'another app');
+  } finally { rmSync(folder, {recursive: true, force: true}); }
+});
+
+import {utimesSync} from 'node:fs';
+import {ensureGuest} from './guest.js';
+
+test('the library for SDL2 programs is built once, and again when its source is newer', {skip: process.platform !== 'darwin'}, () => {
+  const folder = mkdtempSync(join(tmpdir(), 'afna guest-'));
+  try {
+    mkdirSync(join(folder, 'native'));
+    writeFileSync(join(folder, 'native/guest.c'), '');
+    writeFileSync(join(folder, 'native/build.sh'), 'echo x >>"$1"; echo built');
+    const library = join(folder, 'afna-guest.dylib');
+    assert.equal(ensureGuest(folder, folder), '');
+    assert.equal(ensureGuest(folder, folder), '');
+    assert.equal(readFileSync(library, 'utf8'), 'x\n');
+    utimesSync(library, 1, 1);
+    ensureGuest(folder, folder);
+    assert.equal(readFileSync(library, 'utf8'), 'x\nx\n');
+    writeFileSync(join(folder, 'native/build.sh'), 'echo "SDL2 is missing" >&2; exit 3');
+    rmSync(library);
+    assert.equal(ensureGuest(folder, folder), 'SDL2 is missing');
   } finally { rmSync(folder, {recursive: true, force: true}); }
 });

@@ -44,8 +44,8 @@ afna install-app
 ```
 
 This puts `Afenestra.app` into `~/Applications`, so it starts from Spotlight, the Finder or the Dock, without another
-terminal. The app is a copy of the program `afna` starts, with `blood-browser` and `afna-guest.dylib` when they are
-beside it. It is built and signed on your Mac, for your Mac: run the command again after an update.
+terminal. The app is a copy of the program `afna` starts, with `blood-browser` when that is
+beside it, and the library for [graphical programs](#graphical-programs) when SDL2 is installed. It is built and signed on your Mac, for your Mac: run the command again after an update.
 
 Scenes open in the Bloo3D-Ray checkout beside Afenestra's. For one elsewhere:
 `BLOO3D_RAY=~/code/bloo3D-ray afna install-app`. The app finds `node` through your login shell.
@@ -105,12 +105,14 @@ keyboard go back to it. Several can run at once, one in each tile.
 `--light` draws one pixel a point instead of the full Retina resolution. The picture is coarser and much faster:
 [Wyoming](https://github.com/Pengeszikra/wyoming-space-station) runs at about 55 frames a second on an M1, against 16 to 25 without it.
 
-This needs macOS and a small library beside `afna`, built with SDL2 from Homebrew:
+This needs macOS, SDL2 from Homebrew and the Command Line Tools:
 
 ```sh
 brew install sdl2
-sh native/build.sh
 ```
+
+The npm launcher and `afna install-app` then build a small library beside the program by themselves. If you start
+`build/afna` directly, build it with `sh native/build.sh`.
 
 - Only a program's first OpenGL window is shown.
 - The program has to load SDL2 as a shared library, the same one the library was built with. Programs with SDL2

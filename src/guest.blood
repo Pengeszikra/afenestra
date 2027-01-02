@@ -153,7 +153,7 @@ pub fn run_guest(given: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         let me = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
         let library = std.path.join(std.path.parent(me) ?? "/", GUEST_LIBRARY)
         if !(std.sys.Fs.exists(library)?) {
-            std.sys.Stdio.eprintln("afna: $library is missing. In the source folder: sh native/build.sh")
+            std.sys.Stdio.eprintln("afna: $library is missing. Install SDL2 (brew install sdl2) and start afna again, or in the source folder: sh native/build.sh")
             let _ = try std.sys.Fs.remove_tree(guest.dir)
             return 1
         }

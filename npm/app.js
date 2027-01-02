@@ -4,9 +4,10 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { version } from './index.js';
+import { GUEST, ensureGuest } from './guest.js';
 
 export const BUNDLE_ID = 'com.github.pengeszikra.afenestra';
-const HELPERS = ['afna-guest.dylib', 'blood-browser'];
+const HELPERS = [GUEST, 'blood-browser'];
 
 export const infoPlist = () => `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -46,7 +47,8 @@ function tool(command, argv) {
   if (error || status) throw Error(command + ': ' + (error?.message || stderr.trim()));
 }
 
-/** Makes `folder`/Afenestra.app with the native program in it, in place of an older one. Returns its path. */
+/** Makes `folder`/Afenestra.app with the native program in it, in place of an older one. Returns its path,
+ *  and why SDL2 programs cannot run in it, or ''. */
 export function makeApp({ native, root, folder, ray = '' }) {
   const app = join(folder, 'Afenestra.app');
   if (existsSync(app)) {
@@ -67,30 +69,33 @@ export function makeApp({ native, root, folder, ray = '' }) {
     copyFileSync(join(root, 'assets', 'afenestra.icns'), join(resources, 'afenestra.icns'));
     if (ray) writeFileSync(join(resources, 'bloo3d-ray'), ray + '\n');
     const real = realpathSync(native);
+    // One that is beside the program is taken as it is.
+    const noGuest = existsSync(join(dirname(real), GUEST)) ? '' : ensureGuest(root, programs);
     for (const [from, name] of [[real, 'afna'], ...HELPERS.map(name => [join(dirname(real), name), name])]) {
-      if (!existsSync(from)) continue;
-      copyFileSync(from, join(programs, name));
+      if (existsSync(from)) copyFileSync(from, join(programs, name));
+      if (!existsSync(join(programs, name))) continue;
       chmodSync(join(programs, name), 0o755);
       if (name !== 'afna') tool('/usr/bin/codesign', ['--force', '--sign', '-', join(programs, name)]);
     }
     tool('/usr/bin/codesign', ['--force', '--sign', '-', made]);
     if (existsSync(app)) renameSync(app, join(tmp, 'old.app'));
     renameSync(made, app);
+    return { app, noGuest };
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
-  return app;
 }
 
 export function installApp(native, root) {
   if (process.platform !== 'darwin') { console.error('afna: install-app is for macOS'); return 1; }
   try {
     const ray = findRay(root);
-    const app = makeApp({ native, root, folder: join(homedir(), 'Applications'), ray });
+    const { app, noGuest } = makeApp({ native, root, folder: join(homedir(), 'Applications'), ray });
     // So that Spotlight and the Dock know it at once. The app is fine without it.
     spawnSync('/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister', ['-f', app]);
     console.log('Installed ' + app + '\nStart it from Spotlight or the Finder. After an update run afna install-app again.');
     console.log(ray ? 'Scenes open in ' + ray : 'Bloo3D-Ray was not found, so scenes open in the viewer. To use it: BLOO3D_RAY=FOLDER afna install-app');
+    if (noGuest) console.log('SDL2 programs cannot run in a tile yet: ' + noGuest + '\nThen run afna install-app again.');
     return 0;
   } catch (error) {
     console.error('afna: ' + error.message);
