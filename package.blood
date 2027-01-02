@@ -1,7 +1,7 @@
 /// The native Afenestra shell: a terminal and a 3Draft scene side by side in one window.
 Package {
     name: "afna"
-    version: "27.1.2002"
+    version: "27.1.2003"
     entry: "afna.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
